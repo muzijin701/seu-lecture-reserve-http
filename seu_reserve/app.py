@@ -495,7 +495,9 @@ def scan_delay(details: list[dict[str, Any]], now: float, elapsed: float,
     openings = opening_windows(details) if known is None else known
     bounds = opening_intervals(openings, now)
     target = random.uniform(*(bounds or (interval - 1, interval + 1)))
-    delay = max(0, target - elapsed) if bounds is not None else target
+    # Every phase measures its interval from the request start: a slow round never adds a full
+    # wait on top of the time it already spent.
+    delay = max(0, target - elapsed)
     boundaries = [boundary - now for start, end in openings
                   for boundary in (start - 30, start - FAST_OPENING_LEAD_SECONDS,
                                    min(start + FAST_OPENING_TAIL_SECONDS, end), min(end, start + 300))
@@ -1838,7 +1840,7 @@ def run(settings: Settings, *, session: Any = None,
                                captcha_seconds=round(result.seconds, 3),
                                ocr_seconds=round(result.ocr_seconds, 3),
                                captcha_source=captcha_source, prefetch_age=attempt_prefetch_age,
-                               connect_seconds=result.connect_seconds,
+                               captcha_connect_seconds=result.connect_seconds,
                                rows_age=round(rows_age, 3), rows_data_age=round(rows_data_age, 3),
                                yyrs=lecture.taken, hdzrs=lecture.capacity, remaining=lecture.remaining,
                                precommit_save_seconds=max(0, submission_started - persist_started))
@@ -1891,6 +1893,8 @@ def run(settings: Settings, *, session: Any = None,
                                    outcome=outcome,
                                    code=reply.get('code') if type(reply.get('code')) is int else None,
                                    captcha_source=captcha_source,
+                                   connect_seconds=(round(client.last_connect_seconds, 3)
+                                                    if client.last_connect_seconds is not None else None),
                                    http_status=200, duration_seconds=max(0, clock() - submission_started))
                         if success:
                             emit_success(lecture.wid, 'submission_reply')

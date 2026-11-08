@@ -1280,6 +1280,10 @@ def test_fast_opening_warms_the_submission_session_and_prefetches_once(tmp_path,
     assert lines.index(history) < lines.index(prefetch) < lines.index(warmed[0])
     submitted = next(line for line in lines if line['event'] == 'submission_started')
     assert submitted['captcha_source'] == 'prefetch'
+    # The captcha owner's connection time is separate from the submission's own connection time.
+    assert 'captcha_connect_seconds' in submitted
+    reply = next(line for line in lines if line['event'] == 'submission_reply')
+    assert 'connect_seconds' in reply
     assert school.submitted == ['one']
 
 
@@ -1654,7 +1658,7 @@ def test_random_schedule_uses_both_ends_of_each_range_and_prioritizes_overlaps(m
     assert scan_delay([], 1000, 0, 5, windows) == (.05, True)
     assert scan_delay([], 1040, 0, 5, windows) == (.5, True)
     assert scan_delay([], 1075, 0, 5, windows) == (.05, True)
-    assert scan_delay([], 1380, 100, 5, windows) == (4, False)
+    assert scan_delay([], 1380, 100, 5, windows) == (0, False)
     assert draws == [(.05, .1), (.5, 1.5), (.05, .1), (4, 6)]
     assert scan_delay([], 1020, 0, 5, [(1000, 1020)]) == (4, False)
 

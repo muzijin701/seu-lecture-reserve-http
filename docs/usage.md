@@ -127,9 +127,9 @@ uv run --locked main.py --account 你的一卡通号 --test-mail
 | 你要确认什么 | 重点记录 |
 | --- | --- |
 | 我的活动刷新是否派发／完成 | `prewarm_history_requested`／`history_refreshed` |
-| 主会话是否预热 | `main_session_warmed`／`main_session_warm_failed`，含尝试序号和耗时 |
+| 主会话是否预热 | `main_session_warmed`／`main_session_warm_failed`，含尝试序号、耗时和 `connect_seconds`（null 表示复用连接） |
 | 验证码是否及时就绪 | `captcha_prefetch_started`、`captcha_prefetched`、`captcha_refilled`；看 `lead_seconds`、网络／OCR 耗时和 `connect_seconds` |
-| 何时提交、学校怎样回复 | `submission_started`／`submission_reply`；正文看 `addReservation.do` 的最近响应 |
+| 何时提交、学校怎样回复 | `submission_started`／`submission_reply`；`submission_started.captcha_connect_seconds` 是取码会话建连，`submission_reply.connect_seconds` 是本次提交建连（null 表示复用连接）；正文看 `addReservation.do` 的最近响应 |
 | 本次是否成功 | `reservation_confirmed` 的来源为 `submission_reply`，并核对双字段条件 |
 | 请求失败在哪一步 | `request_failed` 的 `reader`、`endpoint`、`stage`、`duration_seconds` 和各阶段耗时 |
 
