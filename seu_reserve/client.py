@@ -39,6 +39,8 @@ BASE = 'https://ehall.seu.edu.cn/gsapp/sys/yddjzxxtjappseu'
 ENTRY = BASE + '/*default/index.do'
 CAS = 'https://auth.seu.edu.cn/auth/casback/'
 GATEWAY = 'https://vpn.seu.edu.cn'
+BUSINESS_RESPONSE_ENDPOINTS = frozenset({
+    'queryActivityList.do', 'queryMyActivityList.do', 'vcode.do', 'addReservation.do'})
 API_PARAMS = {'clientType': 'SDPBrowserClient', 'platform': 'Linux', 'lang': 'zh-CN'}
 HOSTS = {'auth.seu.edu.cn', 'vpn.seu.edu.cn', 'ehall.seu.edu.cn'}
 # Read bodies in large chunks and bound each blocking read by the remaining request budget:
@@ -288,23 +290,7 @@ class _DeadlineHTTPConnection(_BoundedDNSConnection, Urllib3HTTPConnection):
         Urllib3HTTPConnection.request(self, *args, **kwargs)
 
     def connect(self) -> None:
-        deadline = _current_request_deadline()
-        if deadline is None:
-            _connect_and_measure(Urllib3HTTPConnection.connect, self)
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise socket.timeout('response deadline exceeded')
-        original = self.timeout
-        self.timeout = min(float(original), remaining) if original is not None else remaining
-        try:
-            _connect_and_measure(Urllib3HTTPConnection.connect, self)
-        finally:
-            if original is not None:
-                self.timeout = original
-        if time.monotonic() > deadline:
-            self.close()
-            raise socket.timeout('response deadline exceeded')
+        _connect_and_measure(Urllib3HTTPConnection.connect, self)
 
     def getresponse(self) -> Any:
         deadline = self._response_deadline
@@ -347,23 +333,7 @@ class _DeadlineHTTPSConnection(_BoundedDNSConnection, Urllib3HTTPSConnection):
         return sock
 
     def connect(self) -> None:
-        deadline = _current_request_deadline()
-        if deadline is None:
-            _connect_and_measure(Urllib3HTTPSConnection.connect, self)
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise socket.timeout('response deadline exceeded')
-        original = self.timeout
-        self.timeout = min(float(original), remaining) if original is not None else remaining
-        try:
-            _connect_and_measure(Urllib3HTTPSConnection.connect, self)
-        finally:
-            if original is not None:
-                self.timeout = original
-        if time.monotonic() > deadline:
-            self.close()
-            raise socket.timeout('response deadline exceeded')
+        _connect_and_measure(Urllib3HTTPSConnection.connect, self)
 
     def getresponse(self) -> Any:
         deadline = self._response_deadline
@@ -436,7 +406,7 @@ def _request_stage(stage: str) -> Iterator[None]:
 
 
 def _connect_and_measure(connect: Callable[[Any], None], connection: Any) -> None:
-    """Run one new-connection attempt and record its TCP/TLS handshake duration.
+    """Bound and record a new-connection attempt before any HTTP request can be sent.
 
     urllib3 calls connect() only for a connection that is not reusable, so writing here keeps
     reused connections from reporting a connection cost.
@@ -444,7 +414,23 @@ def _connect_and_measure(connect: Callable[[Any], None], connection: Any) -> Non
     started = time.monotonic()
     try:
         with _request_stage('tls' if isinstance(connection, Urllib3HTTPSConnection) else 'connect'):
-            connect(connection)
+            deadline = _current_request_deadline()
+            if deadline is None:
+                connect(connection)
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout('response deadline exceeded')
+            original = connection.timeout
+            connection.timeout = min(float(original), remaining) if original is not None else remaining
+            try:
+                connect(connection)
+            finally:
+                if original is not None:
+                    connection.timeout = original
+            if time.monotonic() > deadline:
+                connection.close()
+                raise socket.timeout('response deadline exceeded')
     finally:
         REQUEST_CONNECT.value = time.monotonic() - started
 
@@ -504,19 +490,6 @@ def has_code(payload: dict[str, Any], expected: int) -> bool:
     return type(payload.get('code')) is int and payload['code'] == expected
 
 
-def retry_after_seconds(response: Any) -> float:
-    """Return the server's Retry-After in seconds, or 0 when unusable/missing."""
-    from email.utils import parsedate_to_datetime
-    retry = response.headers.get('Retry-After', '')
-    try:
-        seconds = float(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
-    except (ValueError, TypeError, OverflowError, OSError):
-        seconds = 0
-    if not math.isfinite(seconds) or seconds > 253402214400 - time.time():
-        seconds = 0
-    return max(0, seconds)
-
-
 def gateway_connection_failure(error: BaseException) -> bool:
     pending = [error]
     seen: set[int] = set()
@@ -537,10 +510,11 @@ def gateway_connection_failure(error: BaseException) -> bool:
 class RemoteError(Exception):
     """Only fixed, non-sensitive reason codes cross this boundary."""
 
-    def __init__(self, reason: str, retry_after: float = 0, *, http_status: int | None = None):
+    def __init__(self, reason: str, *, http_status: int | None = None,
+                 request_not_sent: bool = False):
         super().__init__(reason)
-        self.retry_after = retry_after
         self.http_status = http_status
+        self.request_not_sent = request_not_sent
         self.host: str | None = None
         self.tls_reason: str | None = None
         self.proxy_used: bool | None = None
@@ -555,11 +529,8 @@ class AuthenticationRejected(RemoteError):
     pass
 
 
-def server_backoff_error(exc: BaseException) -> bool:
-    """Only an explicit HTTP failure or Retry-After may introduce a request backoff."""
-    return (getattr(exc, 'retry_after', 0) > 0
-            or getattr(exc, 'http_status', None) in (429, 502, 503, 504)
-            or isinstance(exc, RemoteError) and str(exc) in ('server_backoff', 'service_unavailable'))
+class BusinessRejected(RemoteError):
+    """A valid school reply ended the task; another transport attempt cannot fix it."""
 
 
 class Client:
@@ -592,9 +563,6 @@ class Client:
         address = environ.get('SEU_VPN_IP', '').strip()
         self.gateway_adapter = GatewayIPAdapter(address) if address else None
         self.initial_authentication = True
-        # The school rejects too-frequent SMS sends. The deadline lives on the instance: a
-        # campus -> gateway fallback calls login() a second time and must not reset it.
-        self.sms_retry_at = 0.0
 
     def device_fingerprint(self) -> str | None:
         """Stable local fingerprint for the trusted-device opt-in; None when disabled.
@@ -615,6 +583,60 @@ class Client:
             self.diagnostic(event, **fields)
         except Exception:
             pass
+
+    def private_response(self, reply: Any, captcha: str = '', *, include_image: bool = False) -> Any:
+        secrets = {captcha, self.environ.get('SEU_PASSWORD', '')}
+        for cookie in getattr(self.session, 'cookies', ()):
+            if isinstance(value := getattr(cookie, 'value', None), str):
+                secrets.add(value)
+        patterns = [re.compile(r'(?<![\w])' + re.escape(secret) + r'(?![\w])') if len(secret) < 8
+                    else re.compile(re.escape(secret)) for secret in secrets if secret]
+
+        def redact(value: Any, key: str = '') -> Any:
+            if include_image and isinstance(value, str) and value.startswith('data:image/'):
+                return value
+            field = re.sub(r'[^a-z0-9]', '', key.lower())
+            if value is not None and (any(word in field for word in (
+                    'password', 'passwd', 'token', 'ticket', 'cookie', 'authorization', 'captcha', 'vcode',
+                    'sessionid', 'redirecturl', 'fingerprint', 'secret', 'apikey'))
+                    or field in ('sid', 'tgt', 'st') or key in ('密码', '验证码', '会话票据')):
+                return '[已脱敏]'
+            if isinstance(value, dict):
+                return {redact(name): redact(child, name) for name, child in value.items()}
+            if isinstance(value, list):
+                return [redact(item) for item in value]
+            if isinstance(value, str):
+                if ('data:image/' in value.lower() or re.search(
+                        r'(?i)(?:password|passwd|token|ticket|cookie|authorization|vcode|captcha|sessionid|secret|密码|验证码)\s*[:=：]\s*\S', value)):
+                    return '[已脱敏]'
+                for pattern in patterns:
+                    value = pattern.sub('[已脱敏]', value)
+            if type(value) is float and not math.isfinite(value):
+                return '[非标准 JSON 数值]'
+            return value
+
+        return redact(reply)
+
+    def _record_business_response(self, response: Any, endpoint: str, data: Any,
+                                  deadline: float) -> None:
+        if self.diagnostic is None or endpoint not in BUSINESS_RESPONSE_ENDPOINTS:
+            return
+        complete = True
+        try:
+            if getattr(response, 'raw', None) is not None and not response._content_consumed:
+                with _request_stage('body'):
+                    response._content = self._read_body(response, deadline)
+                response._content_consumed = True
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = response.text
+        except (OSError, requests.RequestException, ReadTimeoutError, RemoteError):
+            payload, complete = None, False
+        code = data.get('vcode', '') if isinstance(data, dict) else ''
+        self._diagnose('school_response', endpoint=endpoint, reader=self.request_role,
+                       http_status=response.status_code, body_complete=complete,
+                       response=self.private_response(payload, code, include_image=endpoint == 'vcode.do'))
 
     def _load_trust_cookies(self) -> None:
         """Insert persisted CAS cookies so the first school request can reuse the trusted session.
@@ -695,7 +717,8 @@ class Client:
         Mirrors the CAS SPA's ``verifyTgt`` call: a persisted ``TGT`` cookie can yield a
         ``loginRedirect`` (code 201) or an already-authenticated session (code 200). Returns the
         verified application page, or None so the caller falls through to the normal password/SMS
-        login. Every failure is silent: a trust attempt must never raise or reuse a non-app page.
+        login. Any failure here is an ordinary login failure: there is no server-directed wait to
+        propagate, so the normal login continues after one local diagnostic.
         """
         if not (self.trust_device and self._trust_cookies_loaded):
             return None
@@ -755,20 +778,23 @@ class Client:
         previous_connect = getattr(REQUEST_CONNECT, 'value', None)
         previous_timing = getattr(REQUEST_TIMING, 'value', None)
         trace: dict[str, Any] = dict(stage='request', durations={})
-        REQUEST_TIMING.value = trace if self.diagnostic is not None else None
+        REQUEST_TIMING.value = trace
         started = time.monotonic()
         REQUEST_CONNECT.value = None
         self.requests_made += 1
         try:
             return self._request(method, url, **kwargs)
         except RemoteError as exc:
+            # These stages are recorded inside connection establishment, before the HTTP request.
+            if trace.get('failed_stage') in ('dns', 'tcp', 'tls', 'connect'):
+                exc.request_not_sent = True
             parsed = urlsplit(url)
             endpoint = parsed.path.rsplit('/', 1)[-1]
             if endpoint not in {'queryActivityList.do', 'queryMyActivityList.do', 'vcode.do',
                                 'addReservation.do', 'deleteReservation.do'}:
                 endpoint = 'other'
             self._diagnose('request_failed',
-                reader=self.request_role if self.request_role in ('main', 'activities', 'history', 'background') else 'main',
+                reader=self.request_role if self.request_role in ('main', 'activities', 'history', 'captcha', 'background') else 'main',
                 endpoint=endpoint, stage=trace.get('failed_stage', 'request'),
                 exception_type=trace.get('exception_type', type(exc).__name__),
                 reason=str(exc) if re.fullmatch('[a-z_]+', str(exc)) else type(exc).__name__,
@@ -803,28 +829,34 @@ class Client:
                                                 stream=True, **kwargs)
             finally:
                 REQUEST_DEADLINE.value = previous_deadline
-            retry_after = retry_after_seconds(response)
-            if response.status_code in (429, 502, 503, 504) or retry_after > 0:
-                # Decide from the status line and headers first: a slow or malformed error body
-                # must not turn an explicit rate-limit/overload answer into a generic network
-                # timeout that loses the wait the school asked for.
-                status = response.status_code
-                self._discard(response)
-                reason = 'service_unavailable' if status in (502, 503, 504) else 'server_backoff'
-                raise RemoteError(reason, retry_after, http_status=status)
+            endpoint = (parsed.path.rsplit('/', 1)[-1]
+                        if method.upper() != 'HEAD' and parsed.hostname == 'ehall.seu.edu.cn'
+                        and '/modules/hdyy/' in parsed.path else '')
             if response.status_code != 200:
-                # Only 200 bodies are consumed later (JSON payload or captcha image); redirect
-                # and error bodies are never needed.
+                # Record the school's complete answer (within the remaining budget) before the
+                # status decides the outcome. Redirects keep their existing login/redirect
+                # handling; every other non-200 answer is the same ordinary http_failure, with
+                # the HTTP status kept for local diagnostics only. 429 gets no special wait.
+                self._record_business_response(response, endpoint, kwargs.get('data'), deadline)
                 self._discard(response)
+                if response.status_code not in (301, 302, 303, 307, 308):
+                    raise RemoteError('http_failure', http_status=response.status_code)
                 return response
             if getattr(response, 'raw', None) is not None:
                 # A single Requests/urllib3 timeout is reset between reads; read the body with
                 # the remaining wall-clock budget as the per-read socket timeout so a slow-drip
                 # response cannot overshoot the total response deadline.
-                with _request_stage('body'):
-                    response._content = self._read_body(response, deadline)
+                try:
+                    with _request_stage('body'):
+                        response._content = self._read_body(response, deadline)
+                except (OSError, requests.RequestException, ReadTimeoutError, RemoteError):
+                    if endpoint in BUSINESS_RESPONSE_ENDPOINTS:
+                        self._diagnose('school_response', endpoint=endpoint, reader=self.request_role,
+                                       http_status=response.status_code, body_complete=False, response=None)
+                    raise
                 response._content_consumed = True
                 response.close()
+            self._record_business_response(response, endpoint, kwargs.get('data'), deadline)
         except ReadTimeoutError:
             # Header/status read hit the total response budget.
             raise RemoteError('network_timeout') from None
@@ -850,7 +882,7 @@ class Client:
         except requests.exceptions.ConnectTimeout:
             # The TCP connection was never established, so the request was not sent; this is
             # safe to retry and must not be treated as an unknown submission outcome.
-            raise RemoteError('connect_timeout') from None
+            raise RemoteError('connect_timeout', request_not_sent=True) from None
         except requests.Timeout:
             raise RemoteError('network_timeout') from None
         except requests.ConnectionError as exc:
@@ -1053,17 +1085,12 @@ class Client:
                 answer = self.prompt(instruction).strip()
                 sms_hint = ''
                 if answer == 'send':
-                    now = time.monotonic()
-                    if now < self.sms_retry_at:
-                        wait = max(1, math.ceil(self.sms_retry_at - now))
-                        sms_hint = f'短信发送被学校拒绝或过于频繁，请等待约 {wait} 秒后再输入 send。'
-                        continue
+                    # A failed send is an ordinary reason to prompt again; the school is not
+                    # trusted to return a Retry-After and the flow never pauses.
                     try:
                         sent = self.cas('sendStage2Code', {'userId': username})
-                    except RemoteError as exc:
+                    except RemoteError:
                         self.notify('sms_send_failed')
-                        if server_backoff_error(exc):
-                            self.sms_retry_at = time.monotonic() + max(1.0, exc.retry_after)
                         sms_hint = '短信发送失败，结果未确认；可再次输入 send，或输入已收到的六位验证码。'
                         continue
                     if not has_code(sent, 200):
@@ -1118,9 +1145,8 @@ class Client:
                     # Authentication failures are never routing failures.
                     raise
                 except RemoteError:
-                    # After a successful campus CAS login any HTTP/TLS/network failure while
-                    # entering the application (for example after a network change) means the
-                    # campus route is unusable: fall back once to the existing gateway flow.
+                    # Any route failure while entering the application can fall back to the
+                    # gateway; there is no server-directed wait branch left.
                     self.notify('campus_login_fallback')
                 else:
                     if (urlsplit(app.url).hostname == 'ehall.seu.edu.cn'
@@ -1183,13 +1209,26 @@ class Client:
             raise RemoteError('application_unavailable')
 
     def business(self, endpoint: str, *, method: str = 'POST', **kwargs: Any) -> dict[str, Any]:
-        response = self.request(method, BASE + '/modules/hdyy/' + endpoint, **kwargs)
-        if response.status_code in (301, 302, 303, 307, 308, 401, 403):
-            raise AuthenticationExpired('business_authentication_expired', http_status=response.status_code)
+        try:
+            response = self.request(method, BASE + '/modules/hdyy/' + endpoint, **kwargs)
+        except RemoteError as exc:
+            # The business APIs use 401/403 to say the session must be re-authenticated; the
+            # generic HTTP failure raised for every other non-200 stays as-is.
+            if exc.http_status in (401, 403):
+                raise AuthenticationExpired('business_authentication_expired',
+                                            http_status=exc.http_status) from None
+            raise
+        if response.status_code in (301, 302, 303, 307, 308):
+            raise AuthenticationExpired('business_authentication_expired',
+                                        http_status=response.status_code)
+        if method.upper() == 'HEAD':
+            return {}
         return self.payload(response)
 
     def dataset(self, payload: dict[str, Any], field: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         datas = payload.get('datas')
+        if type(payload.get('code')) in (int, str) and payload['code'] not in (0, '0'):
+            raise BusinessRejected('business_response_invalid')
         if not has_code(payload, 0) or not isinstance(datas, dict) or not isinstance(datas.get(field), list):
             raise RemoteError('business_response_invalid')
         rows = datas[field]
@@ -1216,9 +1255,29 @@ class Client:
             for item in hdrs:
                 if isinstance(item, dict) and isinstance(item.get('HD_WID'), str):
                     counts[item['HD_WID']] = item.get('YYRS')
+        reservations: dict[str, str | None] = {}
+        registrations = datas.get('xsxxList', [])
+        if not isinstance(registrations, list):
+            raise RemoteError('business_rows_invalid')
+        for item in registrations:
+            if not isinstance(item, dict):
+                raise RemoteError('business_rows_invalid')
+            wid, marker = item.get('WID'), item.get('YY_WID')
+            if not isinstance(wid, str) or not wid or (marker is not None and not isinstance(marker, str)):
+                raise RemoteError('business_rows_invalid')
+            marker = marker or None
+            if wid in reservations and reservations[wid] != marker:
+                raise RemoteError('business_rows_invalid')
+            reservations[wid] = marker
         merged: list[dict[str, Any]] = []
         for row in rows:
             activity = dict(row)
+            wid = activity.get('WID')
+            marker = reservations.get(wid) if isinstance(wid, str) else None
+            if marker is not None:
+                if activity.get('YY_WID') not in (None, '', marker):
+                    raise RemoteError('business_rows_invalid')
+                activity['YY_WID'] = marker
             for key in ('HD_WID', 'WID'):
                 identifier = activity.get(key)
                 if isinstance(identifier, str) and identifier in counts:
@@ -1238,7 +1297,7 @@ class Client:
         from PIL import Image, UnidentifiedImageError
         payload = self.business('vcode.do', method='GET', params={'_': int(time.time() * 1000)})
         if not has_code(payload, 0):
-            raise RemoteError('captcha_rejected')
+            raise BusinessRejected('captcha_rejected')
         def image_value(value: Any) -> str | None:
             if isinstance(value, str) and value.startswith('data:image/'):
                 return value

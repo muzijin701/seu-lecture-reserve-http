@@ -17,7 +17,7 @@ def activity(wid='native', **changes):
     # Constructed values, using the field names and types observed in the school response.
     return {'WID': wid, 'JZMC': '【线上】测试讲座', 'JZXL_DISPLAY': SERIES_CATEGORIES[0],
             'JZDD': '腾讯会议', 'JZSJ': '2030-01-01 10:00:00',
-            'HDJSSJ': '2030-01-01 11:00:00', 'FBZT': '1', 'SFKSYY': 0,
+            'HDJSSJ': '2030-01-01 11:00:00', 'FBZT': '1', 'SFKSYY': 1,
             'YYKSSJ': '2029-12-31 19:00:00', 'YYJSSJ': '2030-01-01 09:00:00',
             **changes}
 
@@ -70,7 +70,7 @@ def test_confirmed_target_ends_the_opening_window_while_other_categories_are_nee
     assert execute(school, tmp_path, clock=lambda: OPEN, sleep=stop, background_poller=True) == 130
     assert len(waits) == 1 and 4 <= waits[0] <= 6
     saved = json.loads((tmp_path / 'task.json').read_text())
-    assert saved['selection']['activities'][0]['reason'] == 'already_reserved'
+    assert saved['selection']['activities'][0]['reason'] == 'candidate'
     assert saved['health']['progress']['missing']
 
 
@@ -78,7 +78,7 @@ def test_confirmed_target_ends_the_opening_window_while_other_categories_are_nee
                                           (CLOSE, True), (CLOSE + 1, False)])
 def test_native_reservation_window_boundaries(tmp_path, now, available):
     school = ActivitySchool()
-    school.activities = [activity()]
+    school.activities = [activity(SFKSYY=int(now >= OPEN))]
     assert execute(school, tmp_path, clock=lambda: now) == 130
     assert school.submitted == (['native'] if available else [])
 
@@ -144,7 +144,7 @@ def test_native_activity_still_obeys_existing_reservation_conflicts(tmp_path):
 @pytest.mark.parametrize('clock_now, server_now, available', [
     (OPEN, '2029-12-31 18:59:59', True),
     (OPEN, '2030-01-01 09:00:01', True),
-    (OPEN - 1, '2030-01-01 08:00:00', False),
+    (OPEN - 1, '2030-01-01 08:00:00', True),
     (CLOSE + 1, '2030-01-01 08:00:00', False),
     (OPEN, 'invalid', True),
 ])
@@ -167,6 +167,37 @@ def test_native_capacity_uses_joined_counts(changes, expected):
     assert Lecture.read(row, now=OPEN).availability == expected
 
 
+@pytest.mark.parametrize('signal, expected', [
+    (0, 'reservation_not_started'),
+    ('0', 'reservation_not_started'),
+    (1, 'candidate'),
+    ('1', 'candidate'),
+    (None, 'reservation_not_started'),
+])
+def test_native_school_started_flag_gates_availability(signal, expected):
+    row = activity(SFKSYY=signal)
+    assert Lecture.read(row, now=OPEN - 0.001).availability == expected
+    assert Lecture.read(row, now=OPEN).availability == expected
+    assert Lecture.read(row, now=OPEN + 0.099).availability == expected
+    assert Lecture.read(row, now=OPEN + 0.100).availability == 'candidate'
+    assert Lecture.read(row, now=CLOSE + 0.001).availability == 'reservation_ended'
+
+
+def test_native_school_started_flag_wins_over_the_host_clock(tmp_path):
+    school = ActivitySchool()
+    # The host clock says the window is open, but the school has not started taking reservations.
+    school.activities = [activity(SFKSYY=0)]
+    assert execute(school, tmp_path, clock=lambda: OPEN) == 130
+    assert school.submitted == []
+    # The school's started flag also allows submission when the host clock is still behind.
+    second = tmp_path / 'second'
+    second.mkdir()
+    school2 = ActivitySchool()
+    school2.activities = [activity(SFKSYY=1)]
+    assert execute(school2, second, clock=lambda: OPEN - 0.2) == 130
+    assert school2.submitted == ['native']
+
+
 def test_capacity_full_activity_is_skipped_for_next_candidate(tmp_path):
     school = ActivitySchool()
     school.activities = [activity('full'), activity('open')]
@@ -179,7 +210,7 @@ def test_capacity_full_activity_is_skipped_for_next_candidate(tmp_path):
 
 def test_opening_network_failure_retries_at_fast_cadence_without_counting(tmp_path):
     school = ActivitySchool()
-    school.activities = [activity()]
+    school.activities = [activity(SFKSYY=0)]
     assert execute(school, tmp_path, clock=lambda: OPEN - 31) == 130
 
     class Flaky(ActivitySchool):
@@ -206,7 +237,7 @@ def test_opening_history_failure_does_not_hide_activity_polling(tmp_path):
                 raise requests.Timeout('SECRET history timeout')
             return super().request(method, url, **kwargs)
     school = FlakyHistory()
-    school.activities = [activity()]
+    school.activities = [activity(SFKSYY=0)]
     # Prime a saved selection so the next run starts inside the fast window.
     assert execute(school, tmp_path, clock=lambda: OPEN - 31) == 130
     school.fail_history = True
@@ -224,7 +255,7 @@ def test_opening_history_failure_does_not_hide_activity_polling(tmp_path):
 
 def test_known_opening_survives_a_valid_empty_list(tmp_path):
     school = ActivitySchool()
-    school.activities = [activity()]
+    school.activities = [activity(SFKSYY=0)]
     assert execute(school, tmp_path, clock=lambda: OPEN - 31) == 130
 
     class EmptyAfterFirst(ActivitySchool):
@@ -236,7 +267,7 @@ def test_known_opening_survives_a_valid_empty_list(tmp_path):
                 self.served = True
             return super().request(method, url, **kwargs)
     empty = EmptyAfterFirst()
-    empty.activities = [activity()]
+    empty.activities = [activity(SFKSYY=0)]
     waits = []
     def stop(seconds):
         waits.append(seconds)
@@ -270,88 +301,34 @@ def test_slow_captcha_path_submits_without_an_extra_list_query(tmp_path):
     assert not any(line['event'] == 'candidate_revalidated' for line in lines)
 
 
-def test_overload_503_uses_short_bounded_backoff_in_opening(tmp_path):
+def test_overload_503_is_an_ordinary_failure_that_waits_the_normal_interval(tmp_path):
     class Overloaded(ActivitySchool):
         overloaded = False
+
         def request(self, method, url, **kwargs):
             response = super().request(method, url, **kwargs)
             if self.overloaded and url.endswith('queryActivityList.do'):
                 response.status_code = 503
-                response.headers.pop('Retry-After', None)
                 response._content = b''
             return response
+
     school = Overloaded()
     school.activities = [activity()]
-    assert execute(school, tmp_path, clock=lambda: OPEN - 31) == 130
     school.overloaded = True
     waits = []
-    def stop(seconds):
-        waits.append(seconds)
-        if len(waits) == 5:
-            raise KeyboardInterrupt
-    assert execute(school, tmp_path, clock=lambda: OPEN, sleep=stop) == 130
-    assert waits == [1, 2, 4, 5, 5]
 
-
-def test_overload_503_with_retry_after_is_honored(tmp_path):
-    class Overloaded(ActivitySchool):
-        overloaded = False
-        def request(self, method, url, **kwargs):
-            response = super().request(method, url, **kwargs)
-            if self.overloaded and url.endswith('queryActivityList.do'):
-                response.status_code = 503
-                response.headers['Retry-After'] = '2'
-                response._content = b''
-            return response
-    school = Overloaded()
-    school.activities = [activity()]
-    assert execute(school, tmp_path, clock=lambda: OPEN - 31) == 130
-    school.overloaded = True
-    waits = []
     def stop(seconds):
         waits.append(seconds)
         raise KeyboardInterrupt
+
     assert execute(school, tmp_path, clock=lambda: OPEN, sleep=stop) == 130
-    assert waits == [2]
-
-
-def test_opening_overload_and_rate_limit_recover_without_extra_probes(tmp_path):
-    now = [OPEN - 31]
-    calls = []
-    class Congested(ActivitySchool):
-        errors = []
-        def request(self, method, url, **kwargs):
-            endpoint = urlsplit(url).path.rsplit('/', 1)[-1]
-            if endpoint == 'queryActivityList.do' and self.submitted:
-                raise KeyboardInterrupt
-            if '/modules/hdyy/' in url:
-                calls.append((endpoint, kwargs['timeout']))
-                now[0] += {'queryActivityList.do': 0.4, 'queryMyActivityList.do': 0.2,
-                           'vcode.do': 0.3, 'addReservation.do': 0.4}[endpoint]
-            response = super().request(method, url, **kwargs)
-            if endpoint == 'queryActivityList.do' and self.errors:
-                response.status_code = self.errors.pop(0)
-                response._content = b''
-                if response.status_code == 429:
-                    response.headers['Retry-After'] = '2'
-            return response
-    school = Congested()
-    school.activities = [activity()]
-    assert execute(school, tmp_path, clock=lambda: now[0]) == 130
-    now[0] = OPEN
-    calls.clear()
-    school.errors = [503, 503, 503, 504, 429]
-    waits = []
-    def wait(seconds):
-        waits.append(seconds)
-        assert len(waits) <= 5
-        now[0] += seconds
-    assert execute(school, tmp_path, clock=lambda: now[0], sleep=wait) == 130
-    assert waits == [1, 2, 4, 5, 2]
-    assert calls == [*[('queryActivityList.do', 6)] * 6, ('queryMyActivityList.do', 6),
-                     ('vcode.do', 8), ('addReservation.do', 8), ('queryMyActivityList.do', 6)]
-    assert school.submitted == ['native']
-    assert 'event=reservation_succeeded' in (tmp_path / 'events.log').read_text()
+    # 503 is not a server-directed wait any more: the next attempt keeps the normal round cadence.
+    assert waits and 4 <= waits[0] <= 6
+    saved = json.loads((tmp_path / 'task.json').read_text())
+    assert not saved.get('retry_at') and not saved.get('retry_server')
+    assert 'cooldowns' not in saved
+    errors = [row for row in saved['run_log'] if row.get('kind') == 'request_error']
+    assert errors and errors[-1].get('http_status') == 503
 
 
 def test_recent_history_cache_survives_list_failure_and_enables_submission(tmp_path):
@@ -392,5 +369,7 @@ def test_invalid_ocr_retries_on_the_next_scan_without_cooldown(tmp_path):
             raise KeyboardInterrupt
     assert execute(school, tmp_path, clock=lambda: OPEN, sleep=stop, recognize=lambda _: '') == 130
     captchas = [url for _, url, _ in school.requests if url.endswith('vcode.do')]
-    assert len(captchas) == 8
-    assert not json.loads((tmp_path / 'task.json').read_text())['cooldowns']
+    assert len(captchas) == 2
+    saved = json.loads((tmp_path / 'task.json').read_text())
+    assert 'cooldowns' not in saved and not saved.get('retry_at')
+    assert not saved['confirmed_reservations']

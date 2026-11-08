@@ -1,41 +1,30 @@
 # 项目约定
 
-本项目是多账号讲座预约工具。当前产品规则见 [docs/requirements.md](docs/requirements.md)，配置与排错见 [docs/usage.md](docs/usage.md)，Web 与部署见 [docs/web.md](docs/web.md)。
+[文档导航](docs/README.md) · [业务规则](docs/requirements.md) · [查询策略](docs/thread-query-strategy.md) · [配置与排错](docs/usage.md) · [Web 与部署](docs/web.md)
 
-## 工作重点
+## 阅读与判断
 
-- 优先解决实战中暴露的取图、提交、确认和恢复问题；先核对最近实战证据，再决定改动。
-- 同一行为保留最小有效测试，优先使用已有入口和构造工具；删除重复、过时及只绑定内部实现的断言。凭据保护、提交结果不明时不盲目重提、状态持久化和账号隔离继续验证。
-- 文档只维护当前规则、操作及少量实战证据；历史方案和离线验收通过 Git 追溯。变更直接更新归属文档，不逐轮新建验收报告，不在 README、需求和使用指南重复追加经过。
-- 实现与真实验证分开；开抢验收关注验证码就绪、提交时间、结果确认和故障恢复。产品行为改变先取得用户确认。
+- 探索业务或排查实战前，按[领域指南](docs/agents/domain.md)读取术语、规则和相关 ADR。
+- 修改提交、预热或调度前，读[状态与恢复](docs/requirements.md#状态与恢复)、[ADR-0016](docs/adr/0016-school-compatible-automatic-client.md)和[ADR-0017](docs/adr/0017-main-prewarm-and-authentication-signal.md)，先核对[最近实战证据](docs/acceptance/2026-11-05-prep-history-goal.md)。优先解决取图、提交、确认和恢复问题。
+- 实现与真实验收分开。产品行为改变先取得用户确认；已有确认不重复询问。发现规则与代码不符时明确记录差异，不以文档整理为名改动业务。
 
 ## 开发边界
 
-- 学校请求使用校验证书的 HTTPS。管理台为需要管理员登录的明文 HTTP，仅部署在可信局域网或 VPN；配置启动时读取。
-- 学校密码和 Cookie 本地明文保存；凭据、会话票据不进入仓库、终端、邮件或日志。个人活动详情仅在授权界面、本地状态和私有诊断使用，不进入公共事件或邮件；诊断位于本地状态目录的 `diagnostics.jsonl`。
-- 提交结果不明确时先按活动 ID 核对；保留待确认、时间占位和任务锁。停止或删除本地数据不取消学校预约。
-- 邮件可关闭；调整通知前读取需求中的邮件规则和使用指南，不增加日报或未确认通知类型。
+- 学校请求使用校验证书的 HTTPS。管理员登录的 HTTP 管理台仅部署于可信局域网或 VPN，配置启动时读取。
+- 学校密码和 Cookie 本地明文保存；凭据、票据不进入仓库、终端、邮件或日志。个人活动详情仅用于授权界面、本地状态和私有 `diagnostics.jsonl`，不进入公共事件或邮件。
+- 主线程轮首检查一次本地停止和认证状态，每轮最多提交一次。成功需 `code=0` 且 `datas=1`，接受对应字符串；失败显示脱敏消息，下一轮继续。
+- 输入线程只在成功时更新快照，不唤醒主线程。仅活动列表线程和主线程设置登录态失效标记；重新认证后作废旧验证码，新的我的活动就绪后才提交。
+- 周期请求失败等下一周期／轮次；事件准备最多三次，用尽等下一事件，不自动重派。HEAD 预热每次最多两秒，最迟到 T 结束。429 按普通失败处理，不等待 `Retry-After`。完整规则见[查询策略](docs/thread-query-strategy.md)。
+- 管理台为单页：左侧固定账号侧栏，右侧配置、运行记录、活动、我的活动、接口响应五个固定高度区域；活动／我的活动只读，各区域内部滚动，页面整体也可滚动。接口响应展开后自动刷新不关闭。任务状态为版本 3，拒绝不兼容旧数据，不写迁移或自动清库逻辑。邮件类型按[业务规则](docs/requirements.md#邮件与告警)，不增加日报或未确认通知。
 
-## 阅读入口
+## 文档与任务
 
-预约行为先读[需求](docs/requirements.md)；Web、账号生命周期或部署同时读 [Web 指南](docs/web.md)。
-
-## Agent skills
-
-### Issue tracker
-
-任务与规格使用本仓库的 GitHub Issues；读取、创建、更新 Issue 或关系前读 [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)。
-
-### Triage labels
-
-采用默认五种分诊角色；分诊或维护标签前读 [docs/agents/triage-labels.md](docs/agents/triage-labels.md)。
-
-### Domain docs
-
-采用 single-context：根目录术语表和 `docs/adr/`。探索业务前读 [GLOSSARY.md](GLOSSARY.md) 和 [docs/agents/domain.md](docs/agents/domain.md)。
+- 当前规则、操作和证据各放归属文档，通过链接关联；历史方案用 Git 追溯，不逐轮新建验收报告。学校接口或线程变更同步[查询策略](docs/thread-query-strategy.md)。
+- 术语只定义概念，ADR 记录真实取舍；维护方法见[领域指南](docs/agents/domain.md)。
+- 访问或维护 GitHub Issue、任务关系前按[跟踪器指南](docs/agents/issue-tracker.md)校验仓库；分诊与维护标签前读[标签规则](docs/agents/triage-labels.md)。
 
 ## 验证
 
-使用 Python 3.12、uv 和锁文件。修改代码后运行 `uv run --locked mypy seu_reserve` 和相关入口测试，交付前运行 `uv run --locked pytest`。
+使用 Python 3.12、uv 和锁文件。代码修改后运行 `uv run --locked mypy seu_reserve`，并保留最小有效回归，继续检查凭据保护、回执判断、持久化和账号隔离。
 
-离线边界为 `seu_reserve.app.run`、`seu_reserve.web.create_app` 和 `Manager`；使用构造响应或本地服务、临时配置和状态，不加载真实 `.env`，不访问学校或发邮件。真实链路验证另行授权。
+预约行为以真实学校服务器和运行记录为准，优先复用项目入口与已有探针。真实只读检查及不会产生预约的探针可直接执行；创建、取消预约等学校状态变更按已有授权执行。开抢验收记录验证码就绪、提交时刻、学校确认及恢复；没有场次或证据不足时标明待验证。

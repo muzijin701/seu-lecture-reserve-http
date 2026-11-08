@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import seu_reserve.app as app
 import pytest
+import requests
 from seu_reserve.model import SHANGHAI
 from test_app import School, diagnostics_rows, execute, lecture, native_activity
 from test_unified_workers import install_reader_sessions
@@ -63,13 +64,9 @@ def test_log_handles_close_before_releasing_the_account_checkpoint_lock(tmp_path
     assert execute(school,tmp_path)==130
 
 
-def test_missing_list_uses_deadlines_instead_of_fast_scan_polling(tmp_path, monkeypatch):
+def test_missing_list_uses_phase_scans_without_replacing_inflight_reader(tmp_path, monkeypatch):
     entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
     waits = []
-    class ObservedSignal(app.WorkSignal):
-        def wait(self, timeout=None):
-            waits.append(timeout)
-            return super().wait(timeout)
     class DelayedList(School):
         def request(self, method, url, **kwargs):
             if url.endswith('queryActivityList.do'):
@@ -79,24 +76,24 @@ def test_missing_list_uses_deadlines_instead_of_fast_scan_polling(tmp_path, monk
     school, calls, results = DelayedList(), [], []
     task = app.Task(tmp_path,'test-user')
     now = time.time()
-    task.data['selection'] = dict(activities=[dict(wid='one',title='constructed',
+    task.data['selection'] = dict(updated_at=now, activities=[dict(wid='one',title='constructed',
         reason='reservation_not_started',
         reservation_start=datetime.fromtimestamp(now-1,SHANGHAI).isoformat(),
         reservation_end=datetime.fromtimestamp(now+60,SHANGHAI).isoformat())])
     task.save()
     task.close()
     install_reader_sessions(monkeypatch,school,calls)
-    monkeypatch.setattr(app,'WorkSignal',ObservedSignal)
     runner = threading.Thread(target=lambda:results.append(app.run(
         app.Settings(state_dir=tmp_path,prewarm=False,captcha_prefetch=False),session=school,
         environ={'SEU_USERNAME':'test-user','SEU_PASSWORD':'test-password'},
-        recognize=lambda _:'1234',stop=stopped.is_set)))
+        recognize=lambda _:'1234',stop=stopped.is_set,
+        sleep=lambda duration: (waits.append(duration), stopped.wait(duration)))))
     runner.start()
     try:
         assert entered.wait(1)
         until(lambda:bool(waits))
         time.sleep(.25)
-        assert waits and all(value>=.1 for value in waits)
+        assert waits and all(0 < value <= .1 for value in waits)
         assert sum(endpoint=='queryActivityList.do' for endpoint,*_ in calls)==1
     finally:
         stopped.set()
@@ -105,33 +102,36 @@ def test_missing_list_uses_deadlines_instead_of_fast_scan_polling(tmp_path, monk
     assert results==[130]
 
 
-def test_stop_interrupts_a_server_wait_without_sending_more_requests(tmp_path, monkeypatch):
-    class WaitingSchool(School):
+def test_stop_interrupts_the_round_wait_without_sending_more_requests(tmp_path, monkeypatch):
+    class FailingSchool(School):
         def request(self, method, url, **kwargs):
-            response = super().request(method,url,**kwargs)
             if '/modules/hdyy/' in url:
-                response.status_code = 429
-                response.headers['Retry-After'] = '20'
-            return response
-    school, calls, results = WaitingSchool(), [], []
-    install_reader_sessions(monkeypatch,school,calls)
+                response = super().request(method, url, **kwargs)
+                response.status_code = 503
+                return response
+            return super().request(method, url, **kwargs)
+
+    school, calls, results = FailingSchool(), [], []
+    install_reader_sessions(monkeypatch, school, calls)
     stopped = threading.Event()
     runner = threading.Thread(target=lambda: results.append(app.run(app.Settings(state_dir=tmp_path),
-        session=school,environ={'SEU_USERNAME':'test-user','SEU_PASSWORD':'test-password'},
-        recognize=lambda _: '1234',stop=stopped.is_set)))
+        session=school, environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+        recognize=lambda _: '1234', stop=stopped.is_set)))
     runner.start()
     try:
-        path = tmp_path/'task.json'
-        def backing_off():
+        path = tmp_path / 'task.json'
+
+        def waiting():
             try:
-                return json.loads(path.read_text()).get('health',{}).get('phase')=='backoff'
+                phase = json.loads(path.read_text()).get('health', {}).get('phase')
             except (FileNotFoundError, PermissionError):
                 return False
-        until(backing_off)
+            return phase in ('waiting', 'activities', 'my_activities')
+        until(waiting, seconds=8)
         before, started = len(calls), time.monotonic()
         stopped.set()
         runner.join(1)
-        assert not runner.is_alive() and time.monotonic()-started < 1
+        assert not runner.is_alive() and time.monotonic() - started < 1
         assert len(calls) == before
     finally:
         stopped.set()
@@ -139,115 +139,45 @@ def test_stop_interrupts_a_server_wait_without_sending_more_requests(tmp_path, m
     assert results == [130]
 
 
-def test_positive_history_wakes_the_two_second_pending_pause(tmp_path, monkeypatch):
+def test_first_history_failure_does_not_block_opening_preparation(tmp_path, monkeypatch):
+    from seu_reserve.state import Task
+    history_failed, stopped = threading.Event(), threading.Event()
+    opening = math.ceil(time.time()) + 4
+    stamp = datetime.fromtimestamp(opening, SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
+    closes = datetime.fromtimestamp(opening + 60, SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
+    # A running account has the opening window persisted; preparation must not depend on the
+    # first "my activities" snapshot succeeding.
+    task = Task(tmp_path, 'test-user')
+    task.data['selection'] = dict(updated_at=0, activities=[dict(
+        title='测试讲座', reason='reservation_not_started',
+        reservation_start=datetime.fromtimestamp(opening, SHANGHAI).isoformat(timespec='seconds'),
+        reservation_end=datetime.fromtimestamp(opening + 60, SHANGHAI).isoformat(timespec='seconds'))])
+    task.save()
+    task.close()
     school = School()
-    school.activities = [lecture()]
-    school.submit_timeout = True
-    calls = []
-    install_reader_sessions(monkeypatch, school, calls)
-    monkeypatch.setattr(app.random, 'uniform', lambda *_: .02)
-    monkeypatch.setattr(app, 'short_backoff', lambda _: .01)
-    original = app.new_history_poller
-    def history(query, **kwargs):
-        kwargs['interval'] = .02
-        return original(query, **kwargs)
-    monkeypatch.setattr(app, 'new_history_poller', history)
-    stopped = threading.Event()
+    school.activities = [native_activity(opens=stamp, closes=closes, SFKSYY=0)]
+    request = school.request
+
+    def fail_history(method, url, **kwargs):
+        if url.endswith('queryMyActivityList.do'):
+            history_failed.set()
+            raise requests.Timeout('history request timed out')
+        return request(method, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, 'request', lambda self, *args, **kwargs: fail_history(*args, **kwargs))
     results = []
-    runner = threading.Thread(target=lambda: results.append(app.run(app.Settings(state_dir=tmp_path),
-        session=school, environ={'SEU_USERNAME':'test-user','SEU_PASSWORD':'test-password'},
+    runner = threading.Thread(target=lambda: results.append(app.run(
+        app.Settings(state_dir=tmp_path),
+        environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
         recognize=lambda _: '1234', stop=stopped.is_set)))
     runner.start()
     try:
-        until(lambda: has_event(tmp_path, 'reservation_checked'))
-        started = time.monotonic()
-        school.mine.append({**lecture(), 'HD_WID':'one', 'YYZT':'已预约'})
-        until(lambda: has_event(tmp_path, 'reservation_confirmed'), seconds=1.5)
-        assert time.monotonic()-started < 1.5
+        assert history_failed.wait(1)
+        until(lambda: has_event(tmp_path, 'captcha_prefetched')
+              and has_event(tmp_path, 'main_session_warmed'), seconds=2)
+        assert not has_event(tmp_path, 'history_refreshed')
+        assert not school.submitted
     finally:
         stopped.set()
         runner.join(4)
     assert results == [130]
-    checks = [row for row in diagnostics_rows(tmp_path) if row['event']=='reservation_checked']
-    assert [row['checks'] for row in checks] == [1]
-    assert school.submitted == ['one']
-
-
-def test_pending_history_confirms_while_first_list_request_is_still_waiting(tmp_path, monkeypatch):
-    school = School()
-    school.activities = [lecture()]
-    school.submit_timeout = True
-    assert execute(school, tmp_path) == 130
-    assert json.loads((tmp_path / 'task.json').read_text())['status'] == 'pending'
-
-    entered, release, stopped = threading.Event(), threading.Event(), threading.Event()
-    calls, results = [], []
-    request = school.request
-
-    def blocked_list(method, url, **kwargs):
-        if url.endswith('queryActivityList.do'):
-            entered.set()
-            assert release.wait(4)
-        result = request(method, url, **kwargs)
-        if url.endswith('queryMyActivityList.do'):
-            school.mine = [{**lecture(), 'HD_WID': 'one', 'YYZT': '已预约'}]
-        return result
-
-    school.mine = []
-    monkeypatch.setattr(school, 'request', blocked_list)
-    install_reader_sessions(monkeypatch, school, calls)
-    runner = threading.Thread(target=lambda: results.append(app.run(
-        app.Settings(state_dir=tmp_path, prewarm=False, captcha_prefetch=False), session=school,
-        environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'}, stop=stopped.is_set)))
-    runner.start()
-    try:
-        assert entered.wait(1)
-        until(lambda: has_event(tmp_path, 'reservation_confirmed'), seconds=2)
-        assert not release.is_set() and school.submitted == ['one']
-    finally:
-        stopped.set()
-        release.set()
-        runner.join(4)
-    assert results == [130]
-
-
-def test_preparation_that_starts_after_its_deadline_does_not_fetch_a_stale_image(tmp_path, monkeypatch):
-    school, calls, results, image_jobs = School(), [], [], []
-    active_job = None
-    opening = math.ceil(time.time())+2
-    stamp = datetime.fromtimestamp(opening,SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
-    school.activities = [native_activity(opens=stamp,closes='2030-01-01 09:00:00')]
-    install_reader_sessions(monkeypatch,school,calls)
-    request = school.request
-    monkeypatch.setattr(app, 'CAPTCHA_PREFETCH_TIMEOUT', .1)
-    class DelayedWorker(app.CaptchaWorker):
-        def submit(self, prepare, *, generation):
-            number = self.number
-            def delayed():
-                nonlocal active_job
-                active_job = number
-                if number == 0:
-                    # The worker starts too late to use the configured budget.
-                    time.sleep(.2)
-                return prepare()
-            return super().submit(delayed, generation=generation)
-    def observed_request(method,url,**kwargs):
-        if urlsplit(url).path.endswith('vcode.do'):
-            image_jobs.append(active_job)
-        return request(method,url,**kwargs)
-    monkeypatch.setattr(app,'CaptchaWorker',DelayedWorker)
-    monkeypatch.setattr(school,'request',observed_request)
-    stopped = threading.Event()
-    runner = threading.Thread(name='task-owner',target=lambda:results.append(app.run(
-        app.Settings(state_dir=tmp_path,prewarm=False),session=school,
-        environ={'SEU_USERNAME':'test-user','SEU_PASSWORD':'test-password'},
-        recognize=lambda _:'1234',stop=stopped.is_set)))
-    runner.start()
-    try:
-        until(lambda:bool(school.submitted),seconds=5)
-    finally:
-        stopped.set()
-        runner.join(3)
-    assert results == [130] and image_jobs and all(job is not None and job > 0 for job in image_jobs)
-    assert any(row['event']=='captcha_prefetch_failed' and row.get('reason')=='deadline_expired'
-        for row in diagnostics_rows(tmp_path))

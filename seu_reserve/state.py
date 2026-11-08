@@ -286,93 +286,88 @@ class Task:
             self.created_checkpoint = False
             if self.path.exists() or self.path.is_symlink():
                 data = read_json(self.path)
-                if (not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] not in (1, 2)
-                        or data.get('status') not in ('scanning', 'pending', 'done')
+                if (not isinstance(data, dict) or type(data.get('version')) is not int
+                        or data['version'] != 3
+                        or data.get('status') not in ('scanning', 'done')
                         or not isinstance(data.get('account'), str)
-                        or not isinstance(data.get('activity'), str)
-                        or not isinstance(data.get('cooldowns'), dict)
-                        or (data['status'] == 'pending' and not data['activity'])
-                        or (data['version'] == 1 and data['status'] == 'done' and not data['activity'])
-                        or type(data.get('retry_at', 0)) not in (int, float)
-                        or not 0 <= data.get('retry_at', 0) <= 253402214400
-                        or not isinstance(data.get('retry_server', False), bool)
-                        or any(not isinstance(k, str) or type(v) not in (int, float)
-                               or not 0 <= v <= 253402214400 for k, v in data['cooldowns'].items())):
+                        or not isinstance(data.get('activity'), str)):
                     raise ValueError('state_invalid')
                 alerts = data.get('alerts', {})
                 if (not isinstance(alerts, dict)
                         or any(key not in ('query_failure', 'authentication_required', 'task_failed',
-                                           'reservation_unconfirmed', 'reservation_step_failure',
-                                           # Legacy builds briefly persisted this key; normalize it
-                                           # to task_failed below so a bad login is recoverable.
-                                           'authentication_rejected')
+                                           'reservation_step_failure', 'authentication_rejected')
                                for key in alerts)
                         or any(type(value) not in (int, float) or not math.isfinite(value)
                                or not 0 <= value <= 253402214400 for value in alerts.values())):
                     raise ValueError('state_invalid')
-                for field in ('query_failure_since', 'pending_since', 'step_failure_since',
-                              'pending_start', 'pending_end'):
+                for field in ('query_failure_since', 'step_failure_since'):
                     since = data.get(field)
                     if since is not None and (type(since) not in (int, float) or not math.isfinite(since)
                                               or not 0 <= since <= 253402214400):
                         raise ValueError('state_invalid')
-                checks = data.get('pending_checks')
-                if checks is not None and (type(checks) is not int or not 0 <= checks <= 1_000_000):
+                selection = data.get('selection')
+                if selection is not None and (
+                        not isinstance(selection, dict)
+                        or type(selection.get('updated_at')) not in (int, float)
+                        or not isinstance(selection.get('activities'), list)
+                        or any(not isinstance(item, dict) for item in selection['activities'])):
                     raise ValueError('state_invalid')
-                pending_category = data.get('pending_category')
-                if pending_category is not None and (
-                        not isinstance(pending_category, str) or not pending_category):
+                bookings = data.get('confirmed_reservations', {})
+                if not isinstance(bookings, dict):
                     raise ValueError('state_invalid')
-                hold = data.get('hold')
-                if hold is not None:
-                    if (not isinstance(hold, dict)
-                            or not isinstance(hold.get('activity'), str) or not hold['activity']
-                            or any(type(hold.get(key)) not in (int, float)
-                                   or not math.isfinite(hold[key]) or not 0 <= hold[key] <= 253402214400
-                                   for key in ('start', 'end', 'since', 'until'))
-                            or not hold['end'] > hold['start']
-                            or type(hold.get('attempts')) is not int
-                            or not 0 <= hold['attempts'] <= 100):
+                for wid, entry in bookings.items():
+                    if (not isinstance(wid, str) or not wid or len(wid) > 512
+                            or not isinstance(entry, dict)
+                            or any(value is not None and (type(value) not in (int, float)
+                                   or not math.isfinite(value) or not 0 <= value <= 253402214400)
+                                   for value in (entry.get('start'), entry.get('end')))
+                            or (entry.get('start') is not None and entry.get('end') is not None
+                                and entry['end'] <= entry['start'])
+                            or any(not isinstance(entry.get(key, ''), str) for key in ('title', 'location'))
+                            or entry.get('category') is not None and not isinstance(entry['category'], str)
+                            or entry.get('online') is not None and type(entry['online']) is not bool):
                         raise ValueError('state_invalid')
-                holds = data.get('holds')
-                if holds is not None:
-                    if not isinstance(holds, dict):
+                for key in ('activities_snapshot', 'my_activities_snapshot'):
+                    snapshot = data.get(key)
+                    if snapshot is not None and (
+                            not isinstance(snapshot, dict)
+                            or type(snapshot.get('at')) not in (int, float)
+                            or not 0 <= snapshot['at'] <= 253402214400
+                            or not isinstance(snapshot.get('rows'), list)
+                            or any(not isinstance(row, dict) for row in snapshot['rows'])):
                         raise ValueError('state_invalid')
-                    for wid, entry in holds.items():
-                        if (not isinstance(wid, str) or not wid or len(wid) > 512
-                                or not isinstance(entry, dict)
-                                or any(type(entry.get(key)) not in (int, float)
-                                       or not math.isfinite(entry[key])
-                                       or not 0 <= entry[key] <= 253402214400
-                                       for key in ('start', 'end', 'since', 'until'))
-                                or not entry['end'] > entry['start']
-                                or type(entry.get('attempts')) is not int
-                                or not 0 <= entry['attempts'] <= 100
-                                or not isinstance(entry.get('confirmed'), bool)
-                                or entry.get('category') is not None and (
-                                    not isinstance(entry['category'], str) or not entry['category'])):
-                            raise ValueError('state_invalid')
+                responses = data.get('school_responses', {})
+                if not isinstance(responses, dict) or any(
+                        key not in ('queryActivityList.do', 'queryMyActivityList.do', 'vcode.do',
+                                    'addReservation.do')
+                        or not isinstance(value, dict)
+                        or type(value.get('at')) not in (int, float)
+                        or type(value.get('http_status')) is not int
+                        or not isinstance(value.get('body_complete'), bool)
+                        or 'body' not in value
+                        for key, value in responses.items()):
+                    raise ValueError('state_invalid')
+                run_log = data.get('run_log', [])
+                if (not isinstance(run_log, list) or len(run_log) > 50
+                        or any(not isinstance(entry, dict)
+                               or type(entry.get('at')) not in (int, float)
+                               or not isinstance(entry.get('kind'), str)
+                               or not isinstance(entry.get('message', ''), str)
+                               for entry in run_log)):
+                    raise ValueError('state_invalid')
                 if username and account != data['account']:
                     raise ValueError('state_account_mismatch')
-                if not username and (data['status'] != 'done' or data['version'] == 1):
+                if not username and data['status'] != 'done':
                     raise ValueError('credentials_missing')
                 if isinstance(data.get('health'), dict):
                     mail_history(data['health'])
                 self.data = data
-                legacy_alert = alerts.pop('authentication_rejected', None)
-                if legacy_alert is not None:
-                    alerts['task_failed'] = max(alerts.get('task_failed', 0), legacy_alert)
-                    self.save()
-                if data['version'] == 1:
-                    data['version'] = 2
-                    if data['status'] == 'done':
-                        data.update(status='scanning', activity='')
-                    self.save()
             else:
                 if not username:
                     raise ValueError('credentials_missing')
-                self.data = {'version': 2, 'account': account, 'status': 'scanning',
-                             'activity': '', 'cooldowns': {}}
+                self.data = {'version': 3, 'account': account, 'status': 'scanning',
+                             'activity': '', 'confirmed_reservations': {},
+                             'school_responses': {}, 'run_log': []}
                 self.created_checkpoint = True
                 self.save()
         except BaseException:

@@ -3,7 +3,7 @@ import json
 import pytest
 
 from seu_reserve.model import moment, reservation_display
-from test_app import School, execute, lecture
+from test_app import School, execute, lecture, saved_task
 
 
 def test_current_display_keeps_all_future_bookings_including_salons_and_overlap():
@@ -23,17 +23,22 @@ def test_engine_persists_minimal_display_without_extra_school_queries_and_preser
     school = School()
     school.mine = [lecture(YYZT='已预约')]
     assert execute(school, tmp_path) == 130
-    saved = json.loads((tmp_path / 'task.json').read_text())['reservations']
-    assert saved['items'][0]['wid'] == 'one'
+    saved = saved_task(tmp_path)['my_activities_snapshot']
+    assert saved['rows'][0]['wid'] == 'one'
+    assert saved['rows'][0]['status'] == 'reserved'
     assert len([url for _, url, _ in school.requests if url.endswith('queryMyActivityList.do')]) == 1
+
     class BrokenSchool(School):
         def request(self, method, url, **options):
             if url.endswith('queryMyActivityList.do'):
                 from requests import Timeout
                 raise Timeout('synthetic')
             return super().request(method, url, **options)
+
     assert execute(BrokenSchool(), tmp_path) == 130
-    assert json.loads((tmp_path / 'task.json').read_text())['reservations'] == saved
+    # A failed refresh keeps the last published view instead of clearing it.
+    assert saved_task(tmp_path)['my_activities_snapshot'] == saved
+    assert not any(entry['kind'] == 'submission' for entry in saved_task(tmp_path)['run_log'])
 
 
 def test_display_maps_school_fields_and_orders_rows_by_start_time():

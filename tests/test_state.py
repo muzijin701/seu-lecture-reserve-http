@@ -12,6 +12,22 @@ from seu_reserve.state import (FINGERPRINT_FILE, FINGERPRINT_PATTERN, TRUST_COOK
                                load_trust_cookies, open_nofollow, save_trust_cookies)
 
 
+@pytest.mark.parametrize('booking', [
+    [], {'start': True}, {'start': float('inf')}, {'online': 'true'},
+    {'start': 100, 'end': 99}, {'title': []}, {'category': 1},
+])
+def test_corrupt_receipt_confirmed_bookings_are_preserved_and_rejected(tmp_path, booking):
+    task = Task(tmp_path, 'test-user')
+    data = dict(task.data, confirmed_reservations={'one': booking})
+    task.close()
+    path = tmp_path / 'task.json'
+    path.write_text(json.dumps(data), encoding='utf-8')
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match='state_invalid'):
+        Task(tmp_path, 'test-user')
+    assert path.read_bytes() == original
+
+
 def test_save_retries_a_transient_file_sharing_violation(tmp_path, monkeypatch):
     from seu_reserve import state
     task = Task(tmp_path, 'test-user')

@@ -10,6 +10,35 @@ from test_app import School, execute, lecture
 from test_goals import attended
 
 
+def test_all_four_responses_are_retained_in_private_logs_and_checkpoint(tmp_path):
+    school = School()
+    school.activities = [lecture(HDMC='PRIVATE activity')]
+    request = school.request
+    received = {}
+
+    def capture(method, url, **kwargs):
+        response = request(method, url, **kwargs)
+        endpoint = url.rsplit('/', 1)[-1]
+        if endpoint in ('queryActivityList.do', 'queryMyActivityList.do', 'vcode.do', 'addReservation.do'):
+            payload = response.json()
+            payload['extraSchoolField'] = {'value': [False, None, 'PRIVATE response']}
+            received[endpoint] = payload
+            response._content = json.dumps(payload).encode()
+        return response
+
+    school.request = capture
+    assert execute(school, tmp_path) == 130
+    state = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
+    records = [json.loads(line) for line in
+               (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8').splitlines()]
+    for endpoint, payload in received.items():
+        captured = [row for row in records if row['event'] == 'school_response' and row['endpoint'] == endpoint]
+        assert captured and captured[-1]['response'] == payload
+        assert state['school_responses'][endpoint]['body'] == payload
+    assert len(received) == 4
+    assert 'PRIVATE' not in (tmp_path / 'events.log').read_text(encoding='utf-8')
+
+
 def details(output):
     return json.loads(next(line.split('=', 1)[1] for line in output.splitlines()
                            if line.startswith('activity_details=')))
@@ -34,7 +63,7 @@ def test_excluded_category_missing_fields_does_not_block_target_or_status(
     result = details(capsys.readouterr().out)
     assert result[0] == dict(title='', reason='category_not_allowed',
                              reservation_start=None, reservation_end=None)
-    assert result[1]['reason'] == ('candidate' if check_only else 'already_reserved')
+    assert result[1]['reason'] == 'candidate'
     assert school.submitted == ([] if check_only else ['native'])
     if check_only:
         assert not (tmp_path / 'task.json').exists()
@@ -52,7 +81,7 @@ def test_missing_invalid_or_target_category_still_requires_valid_lecture(
 
 
 @pytest.mark.parametrize('changes, filters, now, reason', [
-    ({}, {}, OPEN - 1, 'reservation_not_started'),
+    ({'SFKSYY': 0}, {}, OPEN - 1, 'reservation_not_started'),
     ({}, {}, CLOSE + 1, 'reservation_ended'),
     ({'FBZT': '-1'}, {}, OPEN, 'not_reservable'),
     ({'YY_WID': 'existing'}, {}, OPEN, 'already_reserved'),
@@ -83,23 +112,20 @@ def test_read_only_diagnostics_match_actual_selection_without_side_effects(
     assert stored[0]['wid'] == 'native' and all('wid' not in item for item in result)
 
 
-def test_legacy_cooldown_is_cleared_and_check_preserves_the_task(tmp_path, capsys):
+def test_check_preserves_the_task_and_private_titles_are_not_logged(tmp_path, capsys):
     school = School()
     school.activities = [lecture(HDMC='PRIVATE lecture')]
     school.submit_replies = [{'code': 1, 'msg': '验证码错误'}] * 8
     assert execute(school, tmp_path, clock=lambda: 1000) == 130
     path = tmp_path / 'task.json'
-    legacy = json.loads(path.read_text())
-    legacy['cooldowns'] = {'one': 1300}
-    path.write_text(json.dumps(legacy))
-    assert execute(school, tmp_path, clock=lambda: 1001) == 130
     saved = json.loads(path.read_text())
-    assert not saved['cooldowns'] and saved['selection']['activities'][0]['reason'] == 'candidate'
+    assert saved['selection']['activities'][0]['reason'] == 'candidate'
+    assert execute(school, tmp_path, clock=lambda: 1001) == 130
     before = path.read_bytes()
     capsys.readouterr()
-    assert execute(school, tmp_path, check_only=True, clock=lambda: 1001) == 0
+    assert execute(school, tmp_path, check_only=True, clock=lambda: 1002) == 0
     assert details(capsys.readouterr().out)[0]['reason'] == 'candidate'
-    assert path.read_bytes() == before and school.submitted == ['one'] * 8
+    assert path.read_bytes() == before and school.submitted == ['one'] * 2
     assert 'PRIVATE' not in (tmp_path / 'events.log').read_text()
 
 

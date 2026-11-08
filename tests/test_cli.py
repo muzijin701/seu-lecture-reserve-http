@@ -12,14 +12,22 @@ def cli(directory, *args, environment=None):
                           env=environment or {}, input='', capture_output=True, text=True, timeout=10)
 
 
+def managed(directory, **options):
+    from seu_reserve.accounts import AccountInput, Accounts
+    accounts = Accounts(directory / 'state')
+    account = accounts.create(AccountInput(username='10001', name='测试账号', password='synthetic', **options))
+    return account, accounts.state_dir(account['id'])
+
+
 def test_status_and_help_do_not_require_credentials_or_network(tmp_path):
     assert cli(tmp_path, '--help').returncode == 0
-    status = cli(tmp_path, '--status')
+    account, state = managed(tmp_path)
+    status = cli(tmp_path, '--account', account['id'], '--status')
     assert status.returncode == 0
     assert status.stdout.splitlines() == ['status=not_started', 'process_running=false',
         'reserved_total=unknown', 'reference_goal_complete=unknown',
         'progress_updated_at=unknown', 'phase=unknown']
-    assert not (tmp_path / 'state').exists()
+    assert not state.exists()
 
 
 @pytest.mark.parametrize('progress, total, complete, updated_at', [
@@ -36,15 +44,16 @@ def test_status_and_help_do_not_require_credentials_or_network(tmp_path):
 ])
 def test_status_shows_saved_reference_progress_without_writing_or_querying(
         tmp_path, progress, total, complete, updated_at):
-    state = tmp_path / 'state'
+    account, state = managed(tmp_path)
     state.mkdir()
     path = state / 'task.json'
-    original = json.dumps({'status': 'pending', 'activity': 'synthetic-activity',
-                          'health': {'progress': progress}})
+    original = json.dumps({'version': 3, 'account': '0' * 64, 'status': 'scanning',
+                           'activity': 'synthetic-activity',
+                           'health': {'progress': progress}})
     path.write_text(original)
-    result = cli(tmp_path, '--status')
+    result = cli(tmp_path, '--account', account['id'], '--status')
     assert result.returncode == 0, result.stderr
-    assert 'status=pending' in result.stdout.splitlines()
+    assert 'status=scanning' in result.stdout.splitlines()
     assert f'reserved_total={total}' in result.stdout.splitlines()
     assert f'reference_goal_complete={complete}' in result.stdout.splitlines()
     assert f'progress_updated_at={updated_at}' in result.stdout.splitlines()
@@ -57,74 +66,22 @@ def test_cli_starts_without_system_timezone_data(tmp_path):
     assert '--check' in result.stdout
 
 
-def test_noninteractive_missing_credentials_fail_without_unsafe_prompt(tmp_path):
-    result = cli(tmp_path)
-    assert result.returncode == 1
-    assert result.stdout.splitlines()[-1] == 'event=credentials_require_terminal'
-    assert 'GetPassWarning' not in result.stderr
 
 
 def test_invalid_configuration_is_rejected_without_echoing_its_value(tmp_path):
     config = tmp_path / 'custom.env'
     config.write_text('SEU_ENABLE_ONLINE="SECRET invalid switch"\n')
-    result = cli(tmp_path, '--config', str(config))
+    result = cli(tmp_path, '--account', 'missing', '--config', str(config))
     assert result.returncode == 1
     assert 'SECRET' not in result.stdout + result.stderr
 
 
-def test_legacy_single_success_requires_credentials_to_recheck_goal(tmp_path):
-    state = tmp_path / 'state'
-    state.mkdir()
-    saved = json.dumps({'version': 1, 'account': '0' * 64,
-        'status': 'done', 'activity': 'one', 'cooldowns': {}})
-    (state / 'task.json').write_text(saved)
-    assert cli(tmp_path, '--status').stdout.splitlines()[0] == 'status=legacy_completed'
-    assert cli(tmp_path).returncode == 1
-    assert (state / 'task.json').read_text() == saved
 
 
-def test_dotenv_is_loaded_automatically_and_controls_state_directory(tmp_path):
-    (tmp_path / '.env').write_text('SEU_STATE_DIR=jobs\n')
-    state = tmp_path / 'jobs'
-    state.mkdir()
-    (state / 'task.json').write_text(json.dumps({'version': 2, 'account': '0' * 64,
-        'status': 'done', 'activity': 'one', 'cooldowns': {}}))
-    result = cli(tmp_path, '--status')
-    assert result.returncode == 0
-    assert result.stdout.splitlines()[0] == 'status=done'
 
 
-def test_environment_overrides_dotenv_and_explicit_path_does_not_search_other_files(tmp_path):
-    (tmp_path / '.env').write_text('SEU_ENABLE_ONLINE=invalid\n')
-    private = tmp_path / 'configuration'
-    private.mkdir()
-    selected = private / '.env'
-    selected.write_text('SEU_ENABLE_ONLINE=false\nSEU_STATE_DIR=jobs\n')
-    state = private / 'overridden'
-    state.mkdir()
-    (state / 'task.json').write_text('{"status":"done"}')
-    result = cli(tmp_path, '--config', str(selected), '--status', environment={'SEU_STATE_DIR': 'overridden'})
-    assert result.returncode == 0
-    assert result.stdout.splitlines()[0] == 'status=done'
 
 
-@pytest.mark.parametrize('environment, expected', [
-    ({'SEU_USERNAME': 'legacy-user'}, 'legacy-user'),
-    ({'SEU_CARD_NUMBER': 'canonical-user', 'SEU_USERNAME': 'legacy-user'}, 'canonical-user'),
-])
-def test_process_account_aliases_override_file_and_resume_the_correct_account(tmp_path, environment, expected):
-    import hashlib
-    (tmp_path / '.env').write_text('SEU_CARD_NUMBER=file-user\n')
-    state = tmp_path / 'state'
-    state.mkdir()
-    (state / 'task.json').write_text(json.dumps({'version': 2,
-        'account': hashlib.sha256(expected.encode()).hexdigest(), 'status': 'done',
-        'activity': 'one', 'cooldowns': {}}))
-    from seu_reserve.cli import configuration_from
-    assert configuration_from(tmp_path / '.env', environment)[1]['SEU_USERNAME'] == expected
-    before = (state / 'task.json').read_text()
-    assert cli(tmp_path, environment=environment).returncode == 1
-    assert (state / 'task.json').read_text() == before
 
 
 @pytest.mark.parametrize('text, expected', [
@@ -137,7 +94,7 @@ def test_process_account_aliases_override_file_and_resume_the_correct_account(tm
 ])
 def test_invalid_dotenv_never_echoes_values_or_starts_authentication(tmp_path, text, expected):
     (tmp_path / '.env').write_text(text)
-    result = cli(tmp_path, '--check')
+    result = cli(tmp_path, '--account', 'missing', '--check')
     assert result.returncode == 1
     assert result.stdout.splitlines()[-1] == expected
     assert 'SIMULATED_SECRET' not in result.stdout + result.stderr
@@ -148,7 +105,8 @@ def test_example_is_valid_dotenv_with_the_confirmed_default_categories(tmp_path)
     from seu_reserve.model import COFFEE_CATEGORY, GOAL_CATEGORIES
     example = Path(__file__).resolve().parents[1] / '.env.example'
     (tmp_path / '.env').write_text(example.read_text())
-    result = cli(tmp_path, '--status')
+    account, _ = managed(tmp_path)
+    result = cli(tmp_path, '--account', account['id'], '--status')
     assert result.returncode == 0
     assert result.stdout.splitlines()[0] == 'status=not_started'
     settings, _ = configuration_from(tmp_path / '.env', {})
@@ -207,6 +165,7 @@ def test_trust_device_switch_defaults_off_and_is_opt_in(tmp_path):
 ])
 def test_test_mail_needs_no_school_credentials_or_task(tmp_path, monkeypatch, capsys, configuration, outcome):
     from seu_reserve.cli import main
+    account, state = managed(tmp_path, recipient='' if not configuration else 'dest@example.com')
     calls = []
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr('os.environ', {})
@@ -217,103 +176,31 @@ def test_test_mail_needs_no_school_credentials_or_task(tmp_path, monkeypatch, ca
     def school_forbidden():
         pytest.fail('test mail must not access the school')
     monkeypatch.setattr('requests.Session', school_forbidden)
-    assert main(['--test-mail']) == (0 if outcome == 'test_mail_accepted' else 1)
+    assert main(['--account', account['id'], '--test-mail']) == (0 if outcome == 'test_mail_accepted' else 1)
     assert calls == (['test_notification'] if outcome == 'test_mail_accepted' else [])
     output = capsys.readouterr().out
     assert 'event=' + outcome in output
     assert 'SECRET' not in output
-    assert not (tmp_path / 'state').exists()
+    assert not state.exists()
 
 
 def test_test_mail_failure_is_safe_and_does_not_create_task(tmp_path, monkeypatch, capsys):
     from seu_reserve.cli import main
+    account, state = managed(tmp_path, recipient='dest@example.com')
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr('os.environ', {})
     (tmp_path / '.env').write_text('SMTP_USERNAME=sender@gmail.com\nSMTP_PASSWORD=SECRET\n')
     def fail(self, event):
         raise OSError('SECRET server reply')
     monkeypatch.setattr('seu_reserve.mail.Mailer.__call__', fail)
-    assert main(['--test-mail']) == 1
+    assert main(['--account', account['id'], '--test-mail']) == 1
     output = capsys.readouterr().out
     assert 'event=notification_failed' in output and 'SECRET' not in output
-    assert not (tmp_path / 'state').exists()
+    assert not state.exists()
 
 
-@pytest.mark.parametrize('mailbox, host', [
-    (None, 'smtp.example.org'), ('sender@gmail.com', 'smtp.gmail.com'),
-    ('sender@QQ.COM', 'smtp.qq.com'), ('sender@163.com', 'smtp.163.com'),
-    ('sender@126.com', 'smtp.126.com'),
-])
-def test_one_dotenv_supplies_credentials_filters_and_mail_without_shell_exports(
-        tmp_path, monkeypatch, capsys, mailbox, host):
-    import base64
-    from types import SimpleNamespace
-    from cryptography.hazmat.primitives.asymmetric import padding
-    from seu_reserve.cli import main
-    from test_app import School, lecture, interrupted
-    from seu_reserve.app import run as run_application
-
-    password = 'test ${literal} # = password'
-    class ConfiguredSchool(School):
-        booked = False
-        def request(self, method, url, **kwargs):
-            if method == 'POST' and url.endswith('casLogin'):
-                assert kwargs['json']['username'] == 'test-user'
-                decoded = self.key.decrypt(base64.b64decode(kwargs['json']['password']), padding.PKCS1v15()).decode()
-                assert decoded == password
-            if self.booked and url.endswith('queryActivityList.do'):
-                raise OSError('PRIVATE failure after booking')
-            if method == 'POST' and url.endswith('addReservation.do'):
-                self.booked = True
-            return super().request(method, url, **kwargs)
-    school = ConfiguredSchool()
-    school.activities = [lecture('skip', HDMC='不匹配'),
-                         lecture('chosen', HDMC='指定讲座', IS_ONLINE=False, JZDD='无锡校区会议室')]
-    messages = []
-    class SMTP:
-        def __init__(self, server, port, **kwargs):
-            assert (server, port) == (host, 465)
-            assert kwargs['context'].check_hostname
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def login(self, username, secret):
-            assert username == (mailbox or 'mail-user')
-            assert secret == 'test ${mail} # = password'
-        def send_message(self, message):
-            messages.append(message)
-    (tmp_path / '.env').write_text(
-        "SEU_CARD_NUMBER=test-user\nSEU_PASSWORD='test ${literal} # = password'\n"
-        "SEU_PREFERRED_LECTURES='[\"指定讲座\"]'\nSEU_PREFERRED_CAMPUS='[\"无锡校区\"]'\n"
-        "SEU_ENABLE_ONLINE=false\nSEU_ENABLE_OFFLINE=true\nSEU_STATE_DIR=jobs\n" +
-        (f"SMTP_USERNAME={mailbox}\nSMTP_PASSWORD='test ${{mail}} # = password'\n"
-         "SMTP_HOST=\nSMTP_PORT=\nMAIL_FROM=\nMAIL_TO=\n" if mailbox else
-         "SMTP_HOST=smtp.example.org\nSMTP_USERNAME=mail-user\nSMTP_PASSWORD='test ${mail} # = password'\n"
-         "MAIL_FROM=sender@example.org\nMAIL_TO=receiver@example.org\n"))
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr('os.environ', {})
-    monkeypatch.setattr('requests.Session', lambda: school)
-    monkeypatch.setattr('smtplib.SMTP_SSL', SMTP)
-    monkeypatch.setattr('ddddocr.DdddOcr', lambda **kwargs: SimpleNamespace(classification=lambda _: '1234'))
-    school.close = lambda: None
-    monkeypatch.setattr('seu_reserve.cli.run', lambda settings, **options:
-                        run_application(settings, **options, background_poller=False,
-                                        sleep=interrupted, prompt=interrupted, clock=lambda: 1000))
-    assert main([]) == 1
-    assert school.submitted == ['chosen']
-    assert len(messages) == 1
-    assert messages[0]['From'] == (mailbox or 'sender@example.org')
-    assert messages[0]['To'] == (mailbox or 'receiver@example.org')
-    assert password not in capsys.readouterr().out
 
 
-def test_resolve_pending_requires_an_interactive_terminal(tmp_path, monkeypatch, capsys):
-    from seu_reserve.cli import main
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr('os.environ', {})
-    assert main(['--resolve-pending']) == 1
-    assert 'event=interactive_terminal_required' in capsys.readouterr().out
 
 
 def test_account_mode_reads_managed_status_and_unknown_account_reports_event(tmp_path):
@@ -335,7 +222,7 @@ def test_account_mode_reads_managed_status_and_unknown_account_reports_event(tmp
 
 def test_empty_data_directory_is_rejected(tmp_path):
     (tmp_path / '.env').write_text('SEU_CARD_NUMBER=1\nSEU_PASSWORD=x\nSEU_DATA_DIR=\n')
-    result = cli(tmp_path, '--status')
+    result = cli(tmp_path, '--account', 'missing', '--status')
     assert result.returncode == 1
     assert result.stdout.splitlines()[-1] == 'event=invalid_data_directory'
 
@@ -343,18 +230,19 @@ def test_empty_data_directory_is_rejected(tmp_path):
 def test_running_checkpoint_blocks_a_second_reservation_loop(tmp_path):
     from seu_reserve.state import Task
     (tmp_path / '.env').write_text('SEU_CARD_NUMBER=1\nSEU_PASSWORD=synthetic\n')
-    task = Task(tmp_path / 'state', '1')
+    account, state = managed(tmp_path)
+    task = Task(state, account['username'])
     try:
         task.data['status'] = 'scanning'
         task.save()
-        result = cli(tmp_path)
+        result = cli(tmp_path, '--account', account['id'])
         assert result.returncode == 1
         assert result.stdout.splitlines()[-1] == 'event=state_in_use'
     finally:
         task.close()
 
 
-def test_check_and_resolve_pending_do_not_require_shared_mail_configuration(tmp_path, monkeypatch, capsys):
+def test_managed_check_does_not_require_shared_mail_configuration(tmp_path, monkeypatch, capsys):
     from seu_reserve import cli
     from seu_reserve.accounts import AccountInput, Accounts
     (tmp_path / '.env').write_text('SEU_DATA_DIR=data\n', encoding='utf-8')
@@ -372,23 +260,6 @@ def test_check_and_resolve_pending_do_not_require_shared_mail_configuration(tmp_
     assert captured['check_only'] is True
     assert captured['environ']['SEU_USERNAME'] == '10001'
     assert not any(key.startswith(('SMTP_', 'MAIL_')) for key in captured['environ'])
-
-    called = {}
-
-    class TtyLike:
-        def isatty(self):
-            return True
-
-    monkeypatch.setattr(cli.sys, 'stdin', TtyLike())
-
-    def fake_resolve(settings, **options):
-        called.update(options)
-        return 0
-
-    monkeypatch.setattr(cli, 'resolve_pending', fake_resolve)
-    assert cli.main(['--config', str(tmp_path / '.env'), '--account', '10001', '--resolve-pending']) == 0
-    assert called['environ']['SEU_USERNAME'] == '10001'
-    assert not any(key.startswith(('SMTP_', 'MAIL_')) for key in called['environ'])
 
     # A normal start still validates the shared mail configuration.
     assert cli.main(['--config', str(tmp_path / '.env'), '--account', '10001']) == 1
@@ -524,11 +395,11 @@ def test_ocr_unavailable_keeps_a_preexisting_checkpoint(tmp_path, monkeypatch, c
     assert (accounts.state_dir(account['id']) / 'task.json').read_bytes() == before
 
 
-def test_ocr_failure_keeps_a_pending_checkpoint_written_before_the_lock(tmp_path, monkeypatch, capsys):
+def test_ocr_failure_keeps_a_checkpoint_written_before_the_lock(tmp_path, monkeypatch, capsys):
     """A previous instance may finish between the lifecycle read and our lock acquisition.
 
     The checkpoint must be judged as pre-existing under the lock, so an OCR failure cannot delete
-    the pending submission evidence another instance just wrote.
+    the checkpoint another instance just wrote.
     """
     from seu_reserve import cli, state
     from seu_reserve.accounts import AccountInput, Accounts
@@ -544,7 +415,7 @@ def test_ocr_failure_keeps_a_pending_checkpoint_written_before_the_lock(tmp_path
         # the filesystem state but before this open acquired the checkpoint lock.
         waiting = real_task(path, username)
         try:
-            waiting.data.update(status='pending', activity='one')
+            waiting.data.update(status='scanning', activity='one')
             waiting.save()
         finally:
             waiting.close()
@@ -557,7 +428,7 @@ def test_ocr_failure_keeps_a_pending_checkpoint_written_before_the_lock(tmp_path
     assert cli.main(['--config', str(config), '--account', '10001']) == 1
     assert 'event=ocr_unavailable' in capsys.readouterr().out
     saved = json.loads((directory / 'task.json').read_text())
-    assert saved['status'] == 'pending' and saved['activity'] == 'one'
+    assert saved['status'] == 'scanning' and saved['activity'] == 'one'
 
 
 def test_failed_startup_cleanup_does_not_delete_a_checkpoint_written_after_unlock(
@@ -583,7 +454,7 @@ def test_failed_startup_cleanup_does_not_delete_a_checkpoint_written_after_unloc
         try:
             later = state.Task(self.directory, '10001')
             try:
-                later.data.update(status='pending', activity='two')
+                later.data.update(status='scanning', activity='two')
                 later.save()
             finally:
                 later.close()
@@ -600,7 +471,7 @@ def test_failed_startup_cleanup_does_not_delete_a_checkpoint_written_after_unloc
         monkeypatch.setattr(state.Task, 'close', original_close)
     assert 'event=ocr_unavailable' in capsys.readouterr().out
     saved = json.loads((directory / 'task.json').read_text())
-    assert saved['status'] == 'pending' and saved['activity'] == 'two'
+    assert saved['status'] == 'scanning' and saved['activity'] == 'two'
 
 
 def test_account_mode_forces_the_managed_settings_before_the_engine_starts(tmp_path, monkeypatch):
@@ -661,3 +532,15 @@ def test_account_mode_rereads_configuration_after_taking_the_lock(tmp_path, monk
     assert cli.main(['--config', str(config), '--account', '10001']) == 0
     assert captured['settings'].online is False and captured['settings'].offline is True
     captured['options']['checkpoint'].close()
+
+
+@pytest.mark.parametrize('args', [[], ['--status'], ['--check'], ['--test-mail']])
+def test_standalone_cli_requires_account_without_creating_data(tmp_path, args):
+    result = cli(tmp_path, *args)
+    assert result.returncode == 2 and '--account' in result.stderr
+    assert not (tmp_path / 'state').exists()
+
+
+def test_manual_resolution_command_is_removed(tmp_path):
+    result = cli(tmp_path, '--account', '10001', '--resolve-pending')
+    assert result.returncode == 2 and 'unrecognized arguments' in result.stderr

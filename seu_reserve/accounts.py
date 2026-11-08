@@ -77,7 +77,7 @@ def account_environ(account: Mapping[str, Any], shared: Mapping[str, str], *,
     result = {key: shared[key] for key in (*MAIL_KEYS, 'SEU_VPN_IP') if key in shared}
     result.update(SEU_USERNAME=account['username'], SEU_PASSWORD=account['password'])
     if not mail:
-        # Read-only commands (--check, --resolve-pending) never send mail, so a broken shared
+        # Read-only commands (--check) never send mail, so a broken shared
         # SMTP configuration must not block them.
         for key in MAIL_KEYS:
             result.pop(key, None)
@@ -221,9 +221,6 @@ class Accounts:
             # Lock before inspecting files: a first CLI start may be about to create task.json,
             # so "no task.json yet" must never skip mutual exclusion.
             validated = Task(directory, account['username'])
-            state = validated.data
-            if state.get('status') == 'pending' or state.get('holds') or state.get('hold'):
-                raise ValueError('reservation_protected')
             # Tombstone before releasing the lock or touching files; a CLI that re-reads the
             # catalogue now refuses to start this account.
             with closing(self.connect()) as db, db:

@@ -234,6 +234,15 @@ def create_app(accounts: Accounts, shared: Mapping[str, str], *, manager: Manage
         supervisor.stop(identifier)
         return {'ok': True}
 
+    @app.post('/api/accounts/{identifier}/send-sms')
+    def send_sms(identifier: str):
+        account = accounts.get(identifier)
+        challenge = supervisor.snapshot(account).get('challenge')
+        if not isinstance(challenge, dict) or not isinstance(challenge.get('id'), str):
+            raise ValueError('challenge_expired')
+        supervisor.answer(identifier, challenge['id'], 'send')
+        return {'ok': True}
+
     @app.post('/api/accounts/{identifier}/answer')
     def answer_challenge(identifier: str, data: AnswerInput):
         supervisor.answer(identifier, data.challenge, data.answer)

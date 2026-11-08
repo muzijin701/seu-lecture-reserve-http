@@ -1,153 +1,1055 @@
 'use strict';
+
+/* 管理台单页：左侧账号侧栏 + 主区固定网格（状态栏、配置、运行记录、活动、我的活动、接口响应）。
+   全部区域随选中账号一起刷新；接口响应的展开状态跨 2 秒刷新保持。 */
 const $ = id => document.getElementById(id);
-let admin = null, metadata = null, records = [], selected = null, creating = false;
-let dirty = false, saving = false, draftFor = '', draftRevision = 0, refreshTimer, refreshVersion = 0, shownChallenge = '';
+
+const SCHOOL_ENDPOINTS = ['queryActivityList.do', 'queryMyActivityList.do', 'vcode.do', 'addReservation.do'];
+const ENDPOINT_LABELS = {
+  'queryActivityList.do': '活动列表',
+  'queryMyActivityList.do': '我的活动',
+  'vcode.do': '预约验证码',
+  'addReservation.do': '提交预约',
+};
+
+const phases = {
+  starting: '正在启动', authentication: '正在登录学校', my_activities: '核对已有预约', activities: '查询讲座',
+  captcha: '识别预约验证码', submitting: '提交预约中', confirming: '核对提交结果', waiting: '等待下次查询',
+  manual_required: '等待人工处理', done: '参考目标已达成（继续运行）', stopped: '已停止', failed: '运行异常',
+};
+
+const availabilityLabels = {
+  candidate: '可预约', reservation_not_started: '尚未开放', reservation_ended: '预约已结束',
+  capacity_full: '名额已满', already_reserved: '已有预约', not_reservable: '当前不可预约',
+  invalid_activity_time: '活动时间无法读取',
+};
+
+const reservationLabels = { reserved: '已预约', cancelled: '已取消', violation: '违约', unknown: '未知' };
+
+const runKindLabels = { task: '任务', auth: '认证', submission: '提交', request_error: '请求错误', notice: '提示' };
+const runKindClasses = { task: 'task', auth: 'auth', submission: 'submission', request_error: 'error', notice: 'notice' };
+const outcomeLabels = {
+  success: '成功', ok: '成功', accepted: '学校已接受', started: '已启动', sent: '已发送',
+  reported_success: '学校确认成功', submitted: '已提交', rejected: '未成功',
+  captcha_wrong: '验证码错误', not_started: '尚未开始', failed: '失败',
+  request_not_sent: '请求未发出', not_sent: '请求未发出',
+};
+
+const errors = {
+  login_rejected: '管理员账号或密码错误。',
+  login_rate_limited: '登录尝试过于频繁，请稍后再试。',
+  authentication_required: '登录已失效，请重新登录。',
+  csrf_rejected: '登录状态已变化，请刷新页面后重试。',
+  account_exists: '这个账号已添加。',
+  account_not_found: '账号已被删除，请选择其他账号。',
+  account_already_running: '该账号已在运行。',
+  account_stopping: '账号正在停止，请稍后再试。',
+  account_identity_immutable: '一卡通号不可修改。',
+  account_deleting: '账号正在清理，请重试删除。',
+  reservation_protected: '仍有待确认预约或时间占位，请先启动账号完成核对。',
+  configuration_conflict: '配置已被其他管理员修改，请重新加载后保存；你的输入仍保留。',
+  mail_configuration_invalid: '公共发信配置无效，请检查服务器配置，或清空此账号收信邮箱。',
+  mail_disabled: '填写收信邮箱后才能发送测试邮件。',
+  challenge_expired: '认证提示已更新，请使用当前提示。',
+  invalid_answer: '请输入六位数字验证码。',
+  invalid_request: '填写内容有误，请检查必填项、邮箱和类别。',
+  password_required: '新增账号需要学校密码。',
+  stop_timeout: '账号尚未停止，请稍后查看。',
+  configuration_or_state_invalid: '配置或本地状态异常，请检查服务器。',
+  restart_exhausted: '账号连续异常退出，请检查后手动启动。',
+  authentication_rejected: '学校拒绝了账号或密码，请核对配置。',
+  credentials_missing: '账号缺少学校密码，请编辑账号补充密码。',
+  ocr_unavailable: '验证码识别不可用，请检查服务器依赖。',
+  unexpected_origin: '请求来源被拒绝，请通过配置的地址访问管理台。',
+  state_invalid: '本地状态来自旧版本，无法读取；请删除该账号旧数据后重新添加。',
+  service_stopping: '服务正在停止，请稍后重试。',
+  state_in_use: '账号正由 CLI 运行，请先在原终端停止它。',
+};
+
+let admin = null;
+let metadata = null;
+let records = [];
+let selected = null;
+let creating = false;
+let dirty = false;
+let saving = false;
+let draftFor = '';
+let draftRevision = 0;
+let refreshTimer;
+let refreshVersion = 0;
 let confirmResolve = null;
-function confirmChoice(message){
-  if(confirmResolve)return Promise.resolve(false);
-  $('confirm-message').textContent=message;$('confirm-dialog').showModal();
-  return new Promise(resolve=>{confirmResolve=resolve;});
+
+/* 弹框只在用户主动关闭后保持安静；切回该账号时清空记录，弹框会再次出现。 */
+const dismissedChallenges = new Map();
+let challengeShownKey = '';
+let challengeBusy = false;
+/* 点“发送短信”会消耗当前提示并由后端重新弹出一条新提示；短暂保留弹框避免闪烁。 */
+let challengeGrace = { id: '', until: 0 };
+
+const sectionCache = { runlog: null, responses: null, activities: null, mine: null };
+
+function node(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
 }
-$('confirm-accept').addEventListener('click',()=>$('confirm-dialog').close('yes'));
-$('confirm-cancel').addEventListener('click',()=>$('confirm-dialog').close('no'));
-$('confirm-dialog').addEventListener('cancel',()=>{$('confirm-dialog').returnValue='no';});
-$('confirm-dialog').addEventListener('close',()=>{const resolve=confirmResolve;confirmResolve=null;resolve?.($('confirm-dialog').returnValue==='yes');});
-const phases = {starting:'正在启动',authentication:'正在登录学校',my_activities:'核对已有预约',activities:'查询讲座',captcha:'识别预约验证码',submitting:'提交预约中',confirming:'核对提交结果',waiting:'等待下次查询',manual_required:'等待人工认证',backoff:'稍后重试',done:'参考目标已达成（继续运行）',stopped:'已停止',failed:'运行异常'};
-const reasons = {candidate:'可预约',reservation_not_started:'尚未开放',reservation_ended:'预约已结束',capacity_full:'名额已满',not_reservable:'当前不可预约',already_reserved:'已有预约',category_not_allowed:'未启用此类别',title_not_selected:'标题不在指定列表',online_disabled:'未启用线上',offline_disabled:'未启用线下',campus_not_selected:'校区不在选择范围',time_conflict:'时间冲突',cooldown:'验证码冷却中',invalid_activity_time:'活动时间无法读取',notice_test_only:'测试或购票公告',retry_limit:'已达安全重试次数'};
-const errors = {login_rejected:'管理员账号或密码错误。',login_rate_limited:'登录尝试过于频繁，请稍后再试。',authentication_required:'登录已失效，请重新登录。',csrf_rejected:'登录状态已变化，请刷新页面后重试。',account_exists:'这个账号已添加。',account_not_found:'账号已被删除，请选择其他账号。',account_already_running:'该账号已在运行。',account_stopping:'账号正在停止，请稍后再试。',account_identity_immutable:'一卡通号不可修改。',account_deleting:'账号正在清理，请重试删除。',reservation_protected:'仍有待确认预约或时间占位，请先启动账号完成核对。',configuration_conflict:'配置已被其他管理员修改，请重新加载后保存；你的输入仍保留。',mail_configuration_invalid:'公共发信配置无效，请检查服务器配置，或清空此账号收信邮箱。',mail_disabled:'填写收信邮箱后才能发送测试邮件。',challenge_expired:'认证提示已更新，请使用当前提示。',invalid_answer:'请输入六位数字验证码。',invalid_request:'填写内容有误，请检查必填项、邮箱和类别。',password_required:'新增账号需要学校密码。',stop_timeout:'账号尚未停止，请稍后查看。',configuration_or_state_invalid:'配置或本地状态异常，请检查服务器。',restart_exhausted:'账号连续异常退出，请检查后手动启动。',authentication_rejected:'学校拒绝了账号或密码，请核对配置。',service_stopping:'服务正在停止，请稍后重试。',state_in_use:'账号正由 CLI 运行，请先在原终端停止它。'};
-function node(tag, className, text){const el=document.createElement(tag);if(className)el.className=className;if(text!==undefined)el.textContent=text;return el;}
-function timestamp(value){return value?new Date(value*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'暂无';}
-function category(value){return (value||'类别未知').replace('人文与科学素养系列讲座_','').replace('人文与科学素养系列讲座-','');}
-function total(values){return values?Object.values(values).reduce((a,b)=>a+b,0):null;}
-function current(){return creating?null:records.find(account=>account.id===selected);}
-function phase(account){return account.external_running?'CLI 正在运行':account.stopping?'正在停止':account.deleting?'待完成删除':account.error==='restarting'?'稍后自动重启':account.running?(phases[account.health?.phase]||'运行中'):account.status==='done'?'参考目标已达成':account.error?'需要关注':'已停止';}
-function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('toast').hidden=true,5500);}
-function showLogin(message=''){
-  if($('confirm-dialog').open)$('confirm-dialog').close('no');
-  admin=null;clearTimeout(refreshTimer);refreshVersion++;
-  $('dashboard').hidden=true;$('user-tools').hidden=true;$('login-view').hidden=false;
-  $('login-error').textContent=message;$('login-form').elements.password.value='';
+
+function timestamp(value) {
+  return value
+    ? new Date(value * 1000).toLocaleString('zh-CN', {
+        timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+      })
+    : '暂无';
 }
-async function api(path,method='GET',data){
-  const headers=method==='GET'?{}:{'Content-Type':'application/json','X-CSRF-Token':admin?.csrf??''};
-  const response=await fetch('/api/'+path,{method,headers,cache:'no-store',body:method==='GET'?undefined:JSON.stringify(data??{})});
-  const body=await response.json().catch(()=>({detail:'request_failed'}));
-  if(!response.ok){
-    if(response.status===401&&path!=='login')showLogin(errors.authentication_required);
-    const error=new Error(errors[body.detail]||(body.detail?.startsWith('mail_')?'邮件发送失败，请检查配置或网络。':'操作未完成，请稍后重试。'));
-    error.code=body.detail;throw error;
+
+function clockTime(value) {
+  return numberOrNull(value) === null
+    ? '暂无'
+    : new Date(value * 1000).toLocaleTimeString('zh-CN', {
+        timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+      });
+}
+
+function category(value) {
+  return (value || '类别未知')
+    .replace('人文与科学素养系列讲座_', '')
+    .replace('人文与科学素养系列讲座-', '');
+}
+
+function total(values) {
+  return values ? Object.values(values).reduce((a, b) => a + b, 0) : null;
+}
+
+function numberOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function current() {
+  return creating ? null : records.find(account => account.id === selected);
+}
+
+function attention(account) {
+  return !!(account.challenge || (account.error && account.error !== 'restarting') || account.status === 'invalid');
+}
+
+function phase(account) {
+  if (account.external_running) return 'CLI 正在运行';
+  if (account.stopping) return '正在停止';
+  if (account.deleting) return '待完成删除';
+  if (account.challenge) return '需要认证';
+  if (account.error === 'restarting') return '稍后自动重启';
+  if (account.running) return phases[account.health?.phase] || '运行中';
+  if (account.status === 'done') return '参考目标已达成';
+  if (account.status === 'invalid') return '状态异常';
+  if (account.error) return '需要关注';
+  return '已停止';
+}
+
+function toast(text) {
+  $('toast').textContent = text;
+  $('toast').hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { $('toast').hidden = true; }, 5500);
+}
+
+/* ---------- 通用对话框 ---------- */
+
+function confirmChoice(message) {
+  if (confirmResolve) return Promise.resolve(false);
+  $('confirm-message').textContent = message;
+  $('confirm-dialog').showModal();
+  return new Promise(resolve => { confirmResolve = resolve; });
+}
+$('confirm-accept').addEventListener('click', () => $('confirm-dialog').close('yes'));
+$('confirm-cancel').addEventListener('click', () => $('confirm-dialog').close('no'));
+$('confirm-dialog').addEventListener('cancel', () => { $('confirm-dialog').returnValue = 'no'; });
+$('confirm-dialog').addEventListener('close', () => {
+  const resolve = confirmResolve;
+  confirmResolve = null;
+  resolve?.($('confirm-dialog').returnValue === 'yes');
+});
+
+/* ---------- HTTP ---------- */
+
+function requestFailed(message, code, status) {
+  const error = new Error(message);
+  error.code = code;
+  error.status = status;
+  return error;
+}
+
+async function api(path, method = 'GET', data) {
+  const headers = method === 'GET' ? {} : { 'Content-Type': 'application/json', 'X-CSRF-Token': admin?.csrf ?? '' };
+  let response;
+  try {
+    response = await fetch('/api/' + path, {
+      method, headers, cache: 'no-store', body: method === 'GET' ? undefined : JSON.stringify(data ?? {}),
+    });
+  } catch {
+    throw requestFailed('网络连接中断，请稍后重试。', 'network_failed', 0);
+  }
+  const body = await response.json().catch(() => ({ detail: 'request_failed' }));
+  if (!response.ok) {
+    if (response.status === 401 && path !== 'login') showLogin(errors.authentication_required);
+    const detail = typeof body?.detail === 'string' ? body.detail : '';
+    const message = errors[detail] || (detail.startsWith('mail_')
+      ? '邮件发送失败，请检查配置或网络。'
+      : detail === 'request_failed' ? '请求未完成，请稍后重试。' : '操作未完成，请稍后重试。');
+    throw requestFailed(message, detail, response.status);
   }
   return body;
 }
-function buildChoices(){
-  [['category-options',metadata.categories,'categories'],['campus-options',metadata.campuses,'campuses']].forEach(([id,values,name])=>{
-    $(id).replaceChildren();values.forEach(value=>{const label=node('label'),input=node('input');input.type='checkbox';input.name=name;input.value=value;label.append(input,document.createTextNode(category(value)));$(id).append(label);});
+
+/* ---------- 账号表单 ---------- */
+
+function buildChoices() {
+  [['category-options', metadata.categories, 'categories'], ['campus-options', metadata.campuses, 'campuses']].forEach(([id, values, name]) => {
+    $(id).replaceChildren();
+    values.forEach(value => {
+      const label = node('label');
+      const input = node('input');
+      input.type = 'checkbox';
+      input.name = name;
+      input.value = value;
+      label.append(input, document.createTextNode(category(value)));
+      $(id).append(label);
+    });
   });
 }
-function populateForm(account){
-  const form=$('account-form');form.reset();dirty=false;draftFor=account?.id??'new';draftRevision=account?.revision??0;
-  ['name','username','recipient'].forEach(key=>form.elements[key].value=account?.[key]??'');
-  form.elements.username.readOnly=!!account;form.elements.password.required=!account;form.elements.password.value='';
-  const options=account?.options??{online:true,offline:true,categories:metadata.categories,campuses:[]};
-  ['online','offline'].forEach(key=>form.elements[key].checked=!!options[key]);
-  form.querySelectorAll('[name=categories]').forEach(el=>el.checked=options.categories.includes(el.value));
-  form.querySelectorAll('[name=campuses]').forEach(el=>el.checked=options.campuses.includes(el.value));
-  $('form-error').textContent='';$('reload-config').hidden=true;
+
+function populateForm(account) {
+  const form = $('account-form');
+  form.reset();
+  dirty = false;
+  draftFor = account?.id ?? 'new';
+  draftRevision = account?.revision ?? 0;
+  ['name', 'username', 'recipient'].forEach(key => { form.elements[key].value = account?.[key] ?? ''; });
+  form.elements.username.readOnly = !!account;
+  form.elements.password.required = !account;
+  form.elements.password.value = '';
+  const options = account?.options ?? { online: true, offline: true, categories: metadata.categories, campuses: [] };
+  ['online', 'offline'].forEach(key => { form.elements[key].checked = !!options[key]; });
+  form.querySelectorAll('[name=categories]').forEach(el => { el.checked = options.categories.includes(el.value); });
+  form.querySelectorAll('[name=campuses]').forEach(el => { el.checked = options.campuses.includes(el.value); });
+  $('form-error').textContent = '';
+  $('reload-config').hidden = true;
 }
-async function selectAccount(identifier){
-  if(saving){toast('正在保存，请稍候。');return;}
-  if(identifier===selected&&!creating)return;
-  if(dirty&&!await confirmChoice('此账号有未保存的修改，放弃这些修改并切换？'))return;
-  selected=identifier;creating=identifier===null;draftFor='';dirty=false;render();
+
+function renderConfig() {
+  const account = current();
+  $('config-target').textContent = account ? `账号：${account.name}` : creating ? '新增账号' : '选择账号';
+  const context = account?.id ?? (dirty ? draftFor : 'new');
+  if (draftFor !== context || (!dirty && draftRevision !== (account?.revision ?? 0))) populateForm(account);
+  const disabled = saving || !!account && (account.external_running || account.stopping || account.deleting);
+  for (const el of $('account-form').elements) el.disabled = disabled;
+  $('draft-state').textContent = dirty ? '有未保存的修改' : account ? '保存后安全生效' : '保存后手动启动';
 }
-function render(){
-  const focus=document.activeElement?.dataset.account;
-  $('total-count').textContent=records.length;$('running-count').textContent=records.filter(a=>a.running).length;
-  $('attention-count').textContent=records.filter(a=>a.challenge||(a.error&&a.error!=='restarting')||a.protected).length;
-  $('account-grid').replaceChildren();
-  records.forEach(account=>{
-    const card=node('button','glass account-card'+(!creating&&account.id===selected?' selected':''));card.type='button';card.dataset.account=account.id;card.setAttribute('aria-pressed',String(!creating&&account.id===selected));
-    const top=node('div','card-top');top.append(node('span','account-avatar',account.name.slice(0,1)),node('span','badge '+(account.challenge||account.error?'attention':account.running?'running':''),phase(account)));
-    const bottom=node('div','card-bottom'),count=node('span');count.append(node('strong','',total(account.health?.progress?.reserved)??'—'),document.createTextNode('/ 8 已预约'));bottom.append(count,node('span','card-arrow','↗'));
-    card.append(top,node('p','card-name',account.name),node('p','identity','账号 · 尾号 '+account.username.slice(-4)),bottom);card.addEventListener('click',()=>selectAccount(account.id));$('account-grid').append(card);
+
+/* ---------- 账号选择 ---------- */
+
+async function selectAccount(identifier) {
+  if (saving) { toast('正在保存，请稍候。'); return; }
+  if (identifier === selected && !creating) return;
+  if (dirty && !await confirmChoice('此账号有未保存的修改，放弃这些修改并切换？')) return;
+  selected = identifier;
+  creating = identifier === null;
+  draftFor = '';
+  dirty = false;
+  /* 切回需要认证的账号时重新弹框：清掉上一次“暂时关闭”的记录。 */
+  if (identifier) dismissedChallenges.delete(identifier);
+  challengeGrace = { id: '', until: 0 };
+  render();
+}
+
+/* ---------- 渲染 ---------- */
+
+function render() {
+  const focus = document.activeElement?.dataset?.account;
+  $('total-count').textContent = records.length;
+  $('running-count').textContent = records.filter(account => account.running).length;
+  $('attention-count').textContent = records.filter(attention).length;
+  renderAccounts(focus);
+  renderRuntime();
+  renderRunLog();
+  renderResponses();
+  renderActivities();
+  renderMyActivities();
+  renderConfig();
+  syncChallenge();
+}
+
+function renderAccounts(focus) {
+  const grid = $('account-grid');
+  grid.replaceChildren();
+  records.forEach(account => {
+    const isSelected = !creating && account.id === selected;
+    const card = node('button', 'glass account-card' + (isSelected ? ' selected' : ''));
+    card.type = 'button';
+    card.dataset.account = account.id;
+    card.setAttribute('aria-pressed', String(isSelected));
+    const top = node('div', 'card-top');
+    top.append(node('span', 'account-avatar', account.name.slice(0, 1)));
+    top.append(node('span', 'badge ' + (attention(account) ? 'attention' : account.running ? 'running' : ''), phase(account)));
+    const reserved = total(account.health?.progress?.reserved);
+    const bottom = node('div', 'card-bottom');
+    const count = node('span');
+    count.append(node('strong', '', reserved ?? '—'), document.createTextNode('/ 8 已预约'));
+    bottom.append(count, node('span', 'card-arrow', '↗'));
+    card.append(top, node('p', 'card-name', account.name),
+      node('p', 'identity', '账号 · 尾号 ' + account.username.slice(-4)), bottom);
+    card.addEventListener('click', () => selectAccount(account.id));
+    grid.append(card);
   });
-  const add=node('button','glass account-card add-card'+(creating?' selected':''));add.type='button';add.dataset.account='new';add.setAttribute('aria-label','新增账号');add.append(node('span','add-symbol','＋'),node('strong','','新增账号'),node('small','','配置后由你启动预约'));add.addEventListener('click',()=>selectAccount(null));$('account-grid').append(add);
-  if(focus)$('account-grid').querySelector(`[data-account="${focus}"]`)?.focus({preventScroll:true});
-  renderDetail();
+  const add = node('button', 'glass account-card add-card' + (creating ? ' selected' : ''));
+  add.type = 'button';
+  add.dataset.account = 'new';
+  add.setAttribute('aria-label', '新增账号');
+  add.append(node('span', 'add-symbol', '＋'), node('strong', '', '新增账号'), node('small', '', '配置后由你启动预约'));
+  add.addEventListener('click', () => selectAccount(null));
+  grid.append(add);
+  if (focus) grid.querySelector(`[data-account="${focus}"]`)?.focus({ preventScroll: true });
 }
-function renderDetail(){
-  const account=current(),health=account?.health??{},progress=health.progress;
-  $('detail-name').textContent=account?.name??(dirty&&!creating?'账号已删除':'新增账号');$('detail-state').textContent=account?phase(account):'等待配置';
-  $('runtime-detail').hidden=!account;$('reservation-panel').hidden=!account;$('selection-panel').hidden=!account;
-  const context=account?.id??(dirty?draftFor:'new');
-  if(draftFor!==context||(!dirty&&draftRevision!==(account?.revision??0)))populateForm(account);
-  const disabled=saving||!!account&&(account.external_running||account.stopping||account.deleting);
-  for(const el of $('account-form').elements)el.disabled=disabled;
-  $('draft-state').textContent=dirty?'有未保存的修改':account?'保存后安全生效':'保存后手动启动';
-  $('completed-count').textContent=total(progress?.reserved)??'—';$('goal-progress').value=total(progress?.reserved)??0;
-  $('planned-count').textContent='参考目标：'+(progress?(progress.complete?'已达成（继续预约）':'未达成'):'未知');
-  $('goal-progress').setAttribute('aria-valuetext',progress?`已预约 ${total(progress.reserved)} 场，参考目标 8 场`:'进度未知');
-  $('category-progress').replaceChildren();metadata.categories.slice(0,3).forEach(value=>{$('category-progress').append(node('span','category-tag'+(progress&&!progress.missing.includes(value)?' covered':''),category(value)+(progress&&!progress.missing.includes(value)?' · 已覆盖':' · 待补齐')));});
-  $('last-query').textContent=timestamp(health.last_query_at);$('next-check').textContent=timestamp(health.next_check_at);$('candidate-count').textContent=health.candidate_count??'未知';
-  $('mail-state').textContent=!account?.mail_enabled?'未启用':({accepted:'SMTP 已接受',failed:'最近发送失败',sending:'正在发送',ready:'已配置',disabled:'未启用'}[health.mail_status]??'尚未发送');
-  const errorActive=health.last_error_active===true;
-  $('account-error').textContent=account?.error&&account.error!=='restarting'?(errors[account.error]||'账号运行异常，请检查服务器。'):errorActive?'最近错误：'+health.last_error:'';
-  $('protected-note').hidden=!account?.protected;
-  $('start-button').disabled=!account||account.supervisor_healthy===false||account.running||account.desired||account.deleting;
-  $('stop-button').disabled=!account||account.external_running||(!account.running&&!account.desired)||account.stopping;
-  $('test-mail-button').disabled=!account?.mail_enabled;$('delete-button').disabled=!account||account.external_running||account.stopping;
-  const challenge=account?.challenge,key=(account?.id??'')+':'+(challenge?.id??'');$('challenge-panel').hidden=!challenge;
-  if(shownChallenge!==key){$('sms-code').value='';shownChallenge=key;}
-  if(challenge){const sms=challenge.kind==='sms';$('challenge-label').textContent=challenge.label;$('send-sms').hidden=!sms;$('sms-label').hidden=!sms;$('sms-code').required=sms;$('answer-button').textContent=sms?'验证并继续':'已处理，重新检查';}
-  $('event-list').replaceChildren();(account?.events??[]).slice().reverse().forEach(event=>{const li=node('li');li.append(node('time','',timestamp(event.at)),node('span','',({task_started:'预约任务已启动',authentication_succeeded:'学校认证成功',authentication_required:'需要人工认证',reservation_succeeded:'预约已确认成功',reservation_unconfirmed:'预约结果待确认',reservation_unconfirmed_released:'已建立时间保护，继续扫描',goal_completed:'参考目标已达成（继续预约）',task_failed:'任务异常退出',query_failure:'查询持续失败',query_recovered:'查询已恢复',notification_finished:'告警邮件发送结束'}[event.event]??event.event)));$('event-list').append(li);});$('events-empty').hidden=!!account?.events?.length;
-  $('selection-list').replaceChildren();(account?.selection??[]).forEach(item=>{const li=node('li');li.append(node('strong','',item.title||'未提供标题'),node('span','',reasons[item.reason]??item.reason));$('selection-list').append(li);});$('selection-empty').hidden=!!account?.selection?.length;
-  renderReservations(account);
+
+function renderRuntime() {
+  const account = current();
+  const health = account?.health ?? {};
+  const progress = health.progress;
+  $('detail-name').textContent = account?.name ?? (dirty && !creating ? '账号已删除' : '新增账号');
+  $('detail-sub').textContent = account ? `账号 · 尾号 ${account.username.slice(-4)}` : '选择账号查看运行状态';
+  $('detail-state').textContent = account ? phase(account) : '等待配置';
+  $('detail-state').className = 'badge ' + (account && attention(account) ? 'attention' : account?.running ? 'running' : '');
+  $('runtime-detail').hidden = !account;
+
+  const reserved = account ? total(progress?.reserved) : null;
+  $('completed-count').textContent = reserved ?? '—';
+  $('goal-progress').value = reserved ?? 0;
+  $('planned-count').textContent = account
+    ? '参考目标：' + (progress ? (progress.complete ? '已达成（继续预约）' : '未达成') : '未知')
+    : '参考目标：未知';
+  $('goal-progress').setAttribute('aria-valuetext', account && progress
+    ? `已预约 ${reserved} 场，参考目标 8 场`
+    : '进度未知');
+
+  $('category-progress').replaceChildren();
+  if (account && metadata) {
+    metadata.categories.slice(0, 3).forEach(value => {
+      const covered = progress ? !progress.missing.includes(value) : false;
+      $('category-progress').append(node('span', 'category-tag' + (covered ? ' covered' : ''),
+        category(value) + (progress ? (covered ? ' · 已覆盖' : ' · 待补齐') : '')));
+    });
+  }
+
+  $('last-query').textContent = timestamp(health.last_query_at);
+  $('next-check').textContent = timestamp(health.next_check_at);
+  $('candidate-count').textContent = health.candidate_count ?? '未知';
+  $('mail-state').textContent = !account?.mail_enabled ? '未启用' : ({
+    accepted: 'SMTP 已接受', failed: '最近发送失败', sending: '正在发送', ready: '已配置', disabled: '未启用',
+  }[health.mail_status] ?? '尚未发送');
+
+  const errorActive = health.last_error_active === true;
+  $('account-error').textContent = account?.status === 'invalid'
+    ? errors.state_invalid
+    : account?.error && account.error !== 'restarting'
+      ? (errors[account.error] || '账号运行异常，请检查服务器。')
+      : errorActive ? '最近错误：' + health.last_error : '';
+
+  let hint = '';
+  if (account?.status === 'invalid') hint = '本地状态无法读取；请按升级说明清理该账号旧数据后重新添加，学校已有预约不会取消。';
+  else if (account?.external_running) hint = '外部 CLI 正在运行此账号，网页不能启动、停止或删除。';
+  else if (account?.stopping) hint = '正在停止账号，请稍候。';
+  else if (account?.deleting) hint = '账号正在清理，请稍候。';
+  else if (account?.error === 'restarting') hint = '账号意外退出，将在数秒后自动重启。';
+  else if (account?.status === 'done') hint = '参考目标已达成，账号仍会按规则继续运行。';
+  $('account-hint').textContent = hint;
+
+  $('start-button').disabled = !account || account.supervisor_healthy === false || account.running
+    || account.desired || account.deleting;
+  $('stop-button').disabled = !account || account.external_running || (!account.running && !account.desired)
+    || account.stopping;
+  $('test-mail-button').disabled = !account?.mail_enabled;
+  $('delete-button').disabled = !account || Boolean(account.external_running) || Boolean(account.stopping);
 }
-function renderReservations(account){
-  const snapshot=account?.reservations,items=snapshot?.items??[];
-  $('reservation-count').textContent=snapshot?items.length:'—';
-  $('reservation-sync').textContent=snapshot?`${snapshot.stale?'上次有效数据 · ':''}同步于 ${timestamp(snapshot.at)}${!account.running?' · 账号已停止':''}`:'尚未同步';
-  $('reservation-list').replaceChildren();items.forEach(item=>{const li=node('li');li.append(node('p','lecture-title',item.title||'活动 '+item.wid),node('p','lecture-meta',`${timestamp(item.start)} — ${timestamp(item.end)}\n${item.location||'地点未提供'} · ${item.online===true?'线上':item.online===false?'线下':'方式未提供'}`),node('span','lecture-tag',category(item.category)+' · 已预约'));$('reservation-list').append(li);});
-  $('reservation-empty').hidden=items.length>0;$('reservation-empty').textContent=snapshot?'最近有效数据中没有尚未结束的预约。':'启动账号后同步学校的有效预约。';
-  const protections=account?.protections??[];$('protection-panel').hidden=!protections.length;$('protection-list').replaceChildren();
-  protections.forEach(item=>{const li=node('li');li.append(node('p','lecture-title',({pending:'提交结果待确认',hold:'未确认的时间占位',confirmed_hold:'已确认，等待学校记录同步'}[item.kind]??'时间保护')),node('p','lecture-meta',`活动 ID：${item.wid}\n${timestamp(item.start)} — ${timestamp(item.end)}`));$('protection-list').append(li);});
+
+/* ---------- 运行记录 ---------- */
+
+function renderRunLog() {
+  const account = current();
+  const entries = Array.isArray(account?.run_log) ? account.run_log : [];
+  const latest = entries[entries.length - 1];
+  $('runlog-count').textContent = entries.length;
+  $('runlog-sync').textContent = !account
+    ? '选择或新增账号后显示运行记录。'
+    : `${entries.length ? `最近 ${entries.length} 条` : '暂无记录'} · 最新 ${timestamp(latest?.at)}${account.running ? '' : ' · 账号未运行'}`;
+  $('run-log-empty').hidden = entries.length > 0;
+  $('run-log-empty').textContent = account
+    ? '暂无运行记录。启动账号后会显示任务、认证、提交结果和错误摘要。'
+    : '选择或新增账号后显示运行记录。';
+
+  const signature = account ? JSON.stringify(entries) : 'none';
+  if (sectionCache.runlog === signature) return;
+  sectionCache.runlog = signature;
+  $('run-log').replaceChildren();
+  entries.slice().reverse().forEach(entry => $('run-log').append(runLogItem(entry)));
 }
-async function refresh(){
-  clearTimeout(refreshTimer);if(!admin)return;const version=++refreshVersion;
-  try{const data=await api('accounts');if(version!==refreshVersion||!admin)return;records=data;
-    if(!creating&&!dirty&&!records.some(a=>a.id===selected)){selected=records[0]?.id??null;creating=!records.length;}
-    render();$('connection-status').textContent=records.some(a=>a.supervisor_healthy===false)?'管理器异常，请检查服务器后重启服务':'状态更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
-  }catch(error){$('connection-status').textContent='连接暂时中断，正在重试';}
-  if(admin&&version===refreshVersion)refreshTimer=setTimeout(refresh,2000);
+
+function runLogItem(entry) {
+  const item = node('li', 'run-entry');
+  const top = node('div', 'run-top');
+  top.append(node('time', 'run-time', timestamp(entry.at)));
+  const kind = entry.kind ?? '';
+  top.append(node('span', 'run-kind ' + (runKindClasses[kind] ?? ''), runKindLabels[kind] ?? kind ?? '事件'));
+  item.append(top);
+  if (typeof entry.message === 'string' && entry.message) item.append(node('p', 'run-message', entry.message));
+  const meta = node('p', 'run-meta');
+  if (typeof entry.endpoint === 'string' && entry.endpoint) meta.append(node('span', 'run-chip', entry.endpoint));
+  if (numberOrNull(entry.http_status) !== null) meta.append(node('span', 'run-chip', 'HTTP ' + entry.http_status));
+  if (typeof entry.outcome === 'string' && entry.outcome) {
+    meta.append(node('span', 'run-chip', outcomeLabels[entry.outcome] ?? entry.outcome));
+  }
+  if (entry.request_not_sent === true) meta.append(node('span', 'run-chip warn', '请求未发出'));
+  if (meta.childNodes.length) item.append(meta);
+  return item;
 }
-async function enter(session){
-  admin=session;$('admin-name').textContent=session.username;const firstLoad=metadata===null;metadata=await api('meta');if(firstLoad)buildChoices();if(!dirty)draftFor='';
-  $('login-view').hidden=true;$('dashboard').hidden=false;$('user-tools').hidden=false;await refresh();window.scrollTo({top:0});
+
+/* ---------- 四接口最新响应 ---------- */
+
+/* 展开状态保存在已渲染的 <details> 上：2 秒刷新只更新正文与滚动位置，
+   不重建、不折叠、不回到顶部；账号切换时清空这些视图，按新账号重置。 */
+const responseViews = new Map();
+let responseAccount = '';
+
+function responseSignature(reply) {
+  return reply
+    ? [reply.at ?? '', reply.http_status ?? '', reply.body_complete === false ? '0' : '1'].join('|')
+    : 'none';
 }
-$('login-form').addEventListener('submit',async event=>{
-  event.preventDefault();const form=event.currentTarget,button=form.querySelector('button');button.disabled=true;$('login-error').textContent='';
-  try{const session=await api('login','POST',{username:form.elements.username.value.trim(),password:form.elements.password.value});form.elements.password.value='';await enter(session);}
-  catch(error){$('login-error').textContent=error.message;}finally{button.disabled=false;}
+
+function responseSlot(endpoint) {
+  let view = responseViews.get(endpoint);
+  if (view) return view;
+  const slot = node('div', 'response-slot');
+  slot.dataset.endpoint = endpoint;
+  const missing = node('p', 'response-missing', `${ENDPOINT_LABELS[endpoint]} · ${endpoint} · 暂无响应`);
+  slot.append(missing);
+  $('school-responses').append(slot);
+  view = {
+    slot, missing, details: null, meta: null, body: null, image: null,
+    reply: null, signature: '', pending: false,
+  };
+  responseViews.set(endpoint, view);
+  return view;
+}
+
+function fillResponseBody(view) {
+  if (!view.reply || !view.body) return;
+  try {
+    view.body.textContent = JSON.stringify(view.reply.body, null, 2);
+  } catch {
+    view.body.textContent = '响应体无法显示。';
+  }
+  view.pending = false;
+}
+
+function responseDetails(view, endpoint) {
+  if (view.details) return view.details;
+  const details = node('details', 'response-details');
+  details.dataset.endpoint = endpoint;
+  const summary = node('summary', 'response-summary');
+  summary.append(node('span', 'response-name', ENDPOINT_LABELS[endpoint]),
+    node('span', 'response-endpoint', endpoint));
+  const meta = node('p', 'response-meta small muted');
+  const image = node('img', 'captcha-preview');
+  image.alt = '预约验证码图片';
+  image.width = 120;
+  image.hidden = true;
+  const body = node('pre', 'response-body');
+  details.append(summary, meta, image, body);
+  details.addEventListener('toggle', () => {
+    if (details.open && view.pending) fillResponseBody(view);
+  });
+  view.details = details;
+  view.meta = meta;
+  view.image = image;
+  view.body = body;
+  view.pending = false;
+  view.slot.replaceChildren(details);
+  return details;
+}
+
+function updateResponse(endpoint, reply) {
+  const view = responseSlot(endpoint);
+  const available = !!reply && typeof reply === 'object' && 'body' in reply;
+  if (!available) {
+    if (view.details) view.details.remove();
+    view.details = null;
+    view.meta = null;
+    view.image = null;
+    view.body = null;
+    view.reply = null;
+    view.signature = '';
+    view.pending = false;
+    view.missing.hidden = false;
+    view.slot.replaceChildren(view.missing);
+    return;
+  }
+  const signature = responseSignature(reply);
+  if (view.signature === signature) return;
+  view.signature = signature;
+  view.reply = reply;
+  const details = responseDetails(view, endpoint);
+  const scrollTop = view.body.scrollTop;
+  view.meta.textContent = `${timestamp(reply.at)} · HTTP ${reply.http_status ?? '—'}${reply.body_complete === false ? ' · 响应体未收全' : ''}`;
+  const dataUrl = endpoint === 'vcode.do' ? findDataUrl(reply.body) : null;
+  if (dataUrl) {
+    view.image.hidden = false;
+    if (view.image.getAttribute('src') !== dataUrl) view.image.src = dataUrl;
+  } else {
+    view.image.hidden = true;
+    view.image.removeAttribute('src');
+  }
+  if (details.open) {
+    fillResponseBody(view);
+    view.body.scrollTop = scrollTop;
+  } else {
+    view.pending = true;
+  }
+}
+
+function captureResponseScroll() {
+  const outer = $('responses-body');
+  const positions = new Map();
+  responseViews.forEach((view, endpoint) => {
+    if (view.body) positions.set(endpoint, view.body.scrollTop);
+  });
+  return { outer: outer ? outer.scrollTop : 0, positions };
+}
+
+function restoreResponseScroll(scroll) {
+  const outer = $('responses-body');
+  if (outer) outer.scrollTop = scroll.outer;
+  scroll.positions.forEach((top, endpoint) => {
+    const body = responseViews.get(endpoint)?.body;
+    if (body) body.scrollTop = top;
+  });
+}
+
+function renderResponses() {
+  const account = current();
+  const responses = account && typeof account.school_responses === 'object' && account.school_responses
+    ? account.school_responses : {};
+  const accountKey = account?.id ?? 'none';
+
+  if (accountKey !== responseAccount) {
+    responseAccount = accountKey;
+    responseViews.clear();
+    $('school-responses').replaceChildren();
+    sectionCache.responses = null;
+  }
+
+  const present = SCHOOL_ENDPOINTS.some(endpoint => responses[endpoint]);
+  $('responses-empty').hidden = present;
+  $('responses-empty').textContent = account
+    ? '暂无接口响应。账号成功请求后会显示四个接口各自最近一笔正文。'
+    : '选择或新增账号后显示接口响应。';
+
+  const latest = SCHOOL_ENDPOINTS
+    .map(endpoint => numberOrNull(responses[endpoint]?.at))
+    .filter(value => value !== null);
+  $('responses-updated').textContent = latest.length ? '已更新 ' + clockTime(Math.max(...latest)) : '';
+
+  const signature = accountKey + '|' + SCHOOL_ENDPOINTS
+    .map(endpoint => endpoint + ':' + responseSignature(responses[endpoint]))
+    .join(',');
+  if (sectionCache.responses === signature) return;
+  sectionCache.responses = signature;
+
+  const scroll = captureResponseScroll();
+  SCHOOL_ENDPOINTS.forEach(endpoint => updateResponse(endpoint, responses[endpoint]));
+  restoreResponseScroll(scroll);
+}
+
+/* 验证码接口的正文里可能带 data:image/... 的图片，保留图片并仍可展开原始 JSON。 */
+function findDataUrl(value, depth = 0) {
+  if (typeof value === 'string') return value.startsWith('data:image/') ? value : null;
+  if (!value || typeof value !== 'object' || depth > 3) return null;
+  for (const key of Object.keys(value)) {
+    const found = findDataUrl(value[key], depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+/* ---------- 活动（只读） ---------- */
+
+function activityCard(row) {
+  const status = availabilityLabels[row.availability] ?? '状态未知';
+  const card = node('article', 'activity-card' + (row.availability === 'candidate' ? ' candidate' : ''));
+  const head = node('div', 'activity-card-head');
+  head.append(node('h3', 'activity-title', row.title || '未提供标题'));
+  head.append(node('span', 'status-tag ' + statusClass(row.availability), status));
+  card.append(head);
+
+  const tags = node('div', 'tag-row');
+  tags.append(node('span', 'tag', category(row.category)));
+  tags.append(node('span', 'tag', row.online === true ? '线上' : row.online === false ? '线下' : '方式未知'));
+  if (row.reserved === true || row.availability === 'already_reserved') tags.append(node('span', 'tag reserved', '本人已约'));
+  if (row.availability === 'candidate') tags.append(node('span', 'tag candidate', '可预约'));
+  card.append(tags);
+
+  card.append(metaRow('活动时间', `${timestamp(row.start)} — ${timestamp(row.end)}`));
+  card.append(metaRow('地点', row.location || '未提供'));
+  card.append(metaRow('预约窗口', row.reservation_start
+    ? `${timestamp(row.reservation_start)} — ${timestamp(row.reservation_end)}` : '未提供'));
+  card.append(metaRow('名额', capacityText(row)));
+  return card;
+}
+
+function statusClass(availability) {
+  if (availability === 'candidate') return 'ok';
+  if (availability === 'already_reserved') return 'reserved';
+  if (availability === 'capacity_full' || availability === 'invalid_activity_time') return 'warn';
+  return '';
+}
+
+function capacityText(row) {
+  const taken = numberOrNull(row.taken);
+  const capacity = numberOrNull(row.capacity);
+  const remaining = numberOrNull(row.remaining);
+  if (capacity !== null && capacity > 0) {
+    const parts = [`${taken ?? 0}/${capacity}`];
+    if (remaining !== null) parts.push(`剩余 ${Math.max(0, remaining)}`);
+    return parts.join(' · ');
+  }
+  return '名额未知';
+}
+
+function metaRow(label, value) {
+  const line = node('p', 'activity-meta');
+  line.append(node('span', 'meta-label', label), node('span', 'meta-value', value));
+  return line;
+}
+
+function renderActivities() {
+  const account = current();
+  const snapshot = account?.activities && typeof account.activities === 'object' ? account.activities : null;
+  const rows = Array.isArray(snapshot?.rows) ? snapshot.rows : [];
+  const list = $('activity-list');
+
+  $('activities-count').textContent = snapshot ? rows.length : '—';
+  $('activities-sync').textContent = !account
+    ? '选择或新增账号后显示活动列表。'
+    : snapshot
+      ? `共 ${rows.length} 条 · 同步于 ${timestamp(snapshot.at)}${account.running ? '' : ' · 账号未运行'}`
+      : '尚未同步活动列表。';
+  $('activities-empty').hidden = rows.length > 0;
+  $('activities-empty').textContent = !account
+    ? '选择或新增账号后显示活动列表。'
+    : snapshot ? '最近一次同步没有活动。' : '暂无活动快照。账号启动并成功查询学校活动列表后显示。';
+
+  const signature = account ? `${account.id}|${snapshot?.at ?? 'null'}|${rows.length}` : 'none';
+  if (sectionCache.activities === signature) return;
+  sectionCache.activities = signature;
+  list.replaceChildren();
+  rows.forEach(row => list.append(activityCard(row)));
+}
+
+/* ---------- 我的活动（只读） ---------- */
+
+function reservationCard(row) {
+  const status = row.status ?? 'unknown';
+  const card = node('article', 'activity-card' + (status === 'reserved' ? ' reserved-row' : ''));
+  const head = node('div', 'activity-card-head');
+  head.append(node('h3', 'activity-title', row.title || '未提供标题'));
+  head.append(node('span', 'status-tag ' + reservationStatusClass(status), reservationLabels[status] ?? status));
+  card.append(head);
+
+  const tags = node('div', 'tag-row');
+  tags.append(node('span', 'tag', category(row.category)));
+  tags.append(node('span', 'tag', row.online === true ? '线上' : row.online === false ? '线下' : '方式未知'));
+  if (row.counted === true) tags.append(node('span', 'tag counted', '计入参考目标'));
+  else if (row.counted === false) tags.append(node('span', 'tag', '不计入参考目标'));
+  else tags.append(node('span', 'tag', '计入情况未知'));
+  card.append(tags);
+
+  card.append(metaRow('活动时间', `${timestamp(row.start)} — ${timestamp(row.end)}`));
+  card.append(metaRow('地点', row.location || '未提供'));
+  return card;
+}
+
+function reservationStatusClass(status) {
+  if (status === 'reserved') return 'ok';
+  if (status === 'violation') return 'danger';
+  if (status === 'cancelled') return 'muted';
+  return '';
+}
+
+function renderMyActivities() {
+  const account = current();
+  const snapshot = account?.my_activities && typeof account.my_activities === 'object' ? account.my_activities : null;
+  const rows = Array.isArray(snapshot?.rows) ? snapshot.rows : [];
+  const list = $('my-activity-list');
+
+  const counts = { reserved: 0, cancelled: 0, violation: 0, unknown: 0 };
+  rows.forEach(row => { counts[row.status in counts ? row.status : 'unknown'] += 1; });
+  const summary = `已预约 ${counts.reserved} · 已取消 ${counts.cancelled} · 违约 ${counts.violation}`;
+
+  $('mine-count').textContent = snapshot ? rows.length : '—';
+  $('mine-sync').textContent = !account
+    ? '选择或新增账号后显示我的活动。'
+    : snapshot
+      ? `共 ${rows.length} 条 · ${summary} · 同步于 ${timestamp(snapshot.at)}${account.running ? '' : ' · 账号未运行'}`
+      : '尚未同步我的活动。';
+  $('mine-empty').hidden = rows.length > 0;
+  $('mine-empty').textContent = !account
+    ? '选择或新增账号后显示我的活动。'
+    : snapshot ? '最近一次同步没有我的活动记录。' : '暂无我的活动快照。账号启动并成功查询学校数据后显示。';
+
+  const signature = account ? `${account.id}|${snapshot?.at ?? 'null'}|${rows.length}` : 'none';
+  if (sectionCache.mine === signature) return;
+  sectionCache.mine = signature;
+  list.replaceChildren();
+  rows.forEach(row => list.append(reservationCard(row)));
+}
+
+/* ---------- 短信认证弹框 ---------- */
+
+function syncChallenge() {
+  const dialog = $('challenge-dialog');
+  const account = current();
+  const challenge = account?.challenge ?? null;
+  const note = $('challenge-note');
+  note.hidden = !challenge;
+  if (challenge) $('challenge-note-label').textContent = challenge.label || '账号需要人工认证。';
+
+  const grace = !!account && challengeGrace.id === account.id && Date.now() < challengeGrace.until;
+  if (!account || (!challenge && !grace) || $('dashboard').hidden) {
+    if (dialog.open) closeChallengeDialog();
+    return;
+  }
+  if (!challenge) return;
+  if (dismissedChallenges.get(account.id) !== challenge.id) dismissedChallenges.delete(account.id);
+  if (dismissedChallenges.get(account.id) === challenge.id) {
+    if (dialog.open) closeChallengeDialog();
+    return;
+  }
+  if ($('confirm-dialog').open) return;
+  fillChallenge(account, challenge);
+  if (!dialog.open) dialog.showModal();
+}
+
+function fillChallenge(account, challenge) {
+  const key = account.id + ':' + challenge.id;
+  if (challengeShownKey === key) return;
+  challengeShownKey = key;
+  $('sms-code').value = '';
+  $('challenge-error').textContent = '';
+  const sms = challenge.kind === 'sms';
+  $('challenge-label').textContent = challenge.label || (sms ? '请输入手机收到的六位短信验证码。' : '');
+  $('send-sms').hidden = !sms;
+  $('sms-label').hidden = !sms;
+  $('sms-code').required = sms;
+  $('answer-button').textContent = sms ? '验证并继续' : '已处理，重新检查';
+  setChallengeBusy(false);
+}
+
+function setChallengeBusy(busy) {
+  challengeBusy = busy;
+  $('send-sms').disabled = busy;
+  $('sms-code').disabled = busy;
+  $('answer-button').disabled = busy;
+}
+
+function closeChallengeDialog() {
+  const dialog = $('challenge-dialog');
+  if (dialog.open) dialog.close();
+  challengeShownKey = '';
+}
+
+function dismissChallenge() {
+  const account = current();
+  if (account?.challenge) dismissedChallenges.set(account.id, account.challenge.id);
+  challengeGrace = { id: '', until: 0 };
+  closeChallengeDialog();
+}
+
+function challengeError(error) {
+  $('challenge-error').textContent = error.code === 'challenge_expired'
+    ? '认证提示已更新，正在刷新，请使用新的提示。'
+    : error.message;
+  if (error.code === 'challenge_expired') refresh();
+}
+
+async function requestSms() {
+  const account = current();
+  const challenge = account?.challenge;
+  if (!account || !challenge || challengeBusy) return;
+  $('challenge-error').textContent = '';
+  setChallengeBusy(true);
+  try {
+    try {
+      await api(`accounts/${account.id}/send-sms`, 'POST');
+    } catch (error) {
+      /* 兼容只提供 /answer 接口的后端：'send' 表示请求发送短信。 */
+      if (error.status !== 404 && error.status !== 405) throw error;
+      await api(`accounts/${account.id}/answer`, 'POST', { challenge: challenge.id, answer: 'send' });
+    }
+    toast('已请求发送短信，请查看手机。');
+    challengeGrace = { id: account.id, until: Date.now() + 10000 };
+    await refresh();
+  } catch (error) {
+    challengeError(error);
+  } finally {
+    setChallengeBusy(false);
+  }
+}
+
+async function submitChallenge() {
+  const account = current();
+  const challenge = account?.challenge;
+  if (!account || !challenge || challengeBusy) return;
+  const sms = challenge.kind === 'sms';
+  const value = sms ? $('sms-code').value.trim() : '';
+  if (sms && !/^[0-9]{6}$/.test(value)) {
+    $('challenge-error').textContent = '请输入六位数字验证码。';
+    $('sms-code').focus();
+    return;
+  }
+  $('challenge-error').textContent = '';
+  setChallengeBusy(true);
+  try {
+    await api(`accounts/${account.id}/answer`, 'POST', { challenge: challenge.id, answer: value });
+    dismissedChallenges.set(account.id, challenge.id);
+    challengeGrace = { id: '', until: 0 };
+    closeChallengeDialog();
+    toast(sms ? '认证信息已提交。' : '已标记处理，正在重新检查。');
+    await refresh();
+  } catch (error) {
+    challengeError(error);
+  } finally {
+    setChallengeBusy(false);
+  }
+}
+
+$('send-sms').addEventListener('click', requestSms);
+$('challenge-form').addEventListener('submit', event => { event.preventDefault(); submitChallenge(); });
+$('challenge-close').addEventListener('click', dismissChallenge);
+$('challenge-dialog').addEventListener('cancel', event => { event.preventDefault(); dismissChallenge(); });
+$('open-challenge').addEventListener('click', () => {
+  const account = current();
+  if (!account?.challenge) return;
+  dismissedChallenges.delete(account.id);
+  challengeGrace = { id: '', until: 0 };
+  challengeShownKey = '';
+  syncChallenge();
 });
-$('logout-button').addEventListener('click',async()=>{
-  if(dirty&&!await confirmChoice('有未保存的修改，放弃并退出登录？'))return;
-  try{await api('logout','POST');dirty=false;draftFor='';$('account-form').reset();records=[];selected=null;creating=false;showLogin();}catch(error){toast(error.message);}
+$('sms-code').addEventListener('input', event => {
+  const input = event.currentTarget;
+  input.value = input.value.replace(/\D/g, '').slice(0, 6);
 });
-$('account-form').addEventListener('input',()=>{dirty=true;$('draft-state').textContent='有未保存的修改';});
-$('account-form').addEventListener('submit',async event=>{
-  event.preventDefault();const form=event.currentTarget,button=$('save-button'),identifier=creating?null:selected;
-  const options={online:form.elements.online.checked,offline:form.elements.offline.checked,categories:[...form.querySelectorAll('[name=categories]:checked')].map(el=>el.value),campuses:[...form.querySelectorAll('[name=campuses]:checked')].map(el=>el.value)};
-  const data={name:form.elements.name.value.trim(),username:form.elements.username.value.trim(),password:form.elements.password.value,recipient:form.elements.recipient.value.trim(),options,revision:draftRevision};
-  saving=true;renderDetail();button.disabled=true;
-  try{const result=await api('accounts'+(identifier?'/'+identifier:''),identifier?'PUT':'POST',data);selected=result.id;creating=false;dirty=false;draftFor='';form.elements.password.value='';toast('账号配置已保存。');await refresh();}
-  catch(error){$('form-error').textContent=error.message;$('reload-config').hidden=error.code!=='configuration_conflict';}
-  finally{saving=false;renderDetail();}
+
+/* ---------- 登录与轮询 ---------- */
+
+function resetWorkspace() {
+  if ($('challenge-dialog').open) closeChallengeDialog();
+  if ($('confirm-dialog').open) $('confirm-dialog').close('no');
+  records = [];
+  selected = null;
+  creating = false;
+  dirty = false;
+  draftFor = '';
+  dismissedChallenges.clear();
+  challengeShownKey = '';
+  Object.keys(sectionCache).forEach(key => { sectionCache[key] = null; });
+  responseViews.clear();
+  responseAccount = '';
+  $('school-responses').replaceChildren();
+  $('responses-updated').textContent = '';
+}
+
+function showLogin(message = '') {
+  admin = null;
+  clearTimeout(refreshTimer);
+  refreshVersion++;
+  resetWorkspace();
+  $('dashboard').hidden = true;
+  $('user-tools').hidden = true;
+  $('login-view').hidden = false;
+  $('login-error').textContent = message;
+  $('login-form').elements.password.value = '';
+}
+
+async function refresh() {
+  clearTimeout(refreshTimer);
+  if (!admin) return;
+  const version = ++refreshVersion;
+  try {
+    const data = await api('accounts');
+    if (version !== refreshVersion || !admin) return;
+    records = Array.isArray(data) ? data : [];
+    if (!creating && !dirty && !records.some(account => account.id === selected)) {
+      selected = records[0]?.id ?? null;
+      creating = !records.length;
+    }
+    render();
+    $('connection-status').textContent = records.some(account => account.supervisor_healthy === false)
+      ? '管理器异常，请检查服务器后重启服务'
+      : '状态更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  } catch {
+    $('connection-status').textContent = '连接暂时中断，正在重试';
+  }
+  if (admin && version === refreshVersion) refreshTimer = setTimeout(refresh, 2000);
+}
+
+async function enter(session) {
+  admin = session;
+  $('admin-name').textContent = session.username;
+  const firstLoad = metadata === null;
+  metadata = await api('meta');
+  if (firstLoad) buildChoices();
+  if (!dirty) draftFor = '';
+  $('login-view').hidden = true;
+  $('dashboard').hidden = false;
+  $('user-tools').hidden = false;
+  await refresh();
+  window.scrollTo({ top: 0 });
+}
+
+$('login-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button');
+  button.disabled = true;
+  $('login-error').textContent = '';
+  try {
+    const session = await api('login', 'POST', {
+      username: form.elements.username.value.trim(), password: form.elements.password.value,
+    });
+    form.elements.password.value = '';
+    await enter(session);
+  } catch (error) {
+    $('login-error').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 });
-$('reload-config').addEventListener('click',async()=>{if(!dirty||await confirmChoice('放弃当前输入，加载最新保存的配置？')){populateForm(current());renderDetail();}});
-async function action(name){const account=current();if(!account)return;try{await api(`accounts/${account.id}/${name}`,'POST');toast(name==='start'?'账号已启动':name==='stop'?'账号已停止':'测试邮件已被 SMTP 接受，请检查收件箱。');await refresh();}catch(error){toast(error.message);}}
-$('start-button').addEventListener('click',()=>action('start'));$('stop-button').addEventListener('click',()=>action('stop'));$('test-mail-button').addEventListener('click',()=>action('test-mail'));
-$('delete-button').addEventListener('click',async()=>{const account=current();if(!account)return;if(account.protected){toast(errors.reservation_protected);return;}if(!await confirmChoice(`删除“${account.name}”的本地凭据、配置和记录？学校已有预约不会取消。${dirty?' 此账号还有未保存的修改。':''}`))return;try{await api('accounts/'+account.id,'DELETE');dirty=false;draftFor='';toast('账号已删除。');await refresh();}catch(error){toast(error.message);}});
-async function answer(value){const account=current();if(!account?.challenge)return;try{await api(`accounts/${account.id}/answer`,'POST',{challenge:account.challenge.id,answer:value});$('sms-code').value='';toast(value==='send'?'已请求发送短信。':'认证输入已提交。');await refresh();}catch(error){toast(error.message);}}
-$('send-sms').addEventListener('click',()=>answer('send'));$('challenge-form').addEventListener('submit',event=>{event.preventDefault();answer(current()?.challenge?.kind==='sms'?$('sms-code').value:'');});
-window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
-(async()=>{try{await enter(await api('session'));}catch(error){showLogin(error.code==='authentication_required'?'':error.message);}})();
+
+$('logout-button').addEventListener('click', async () => {
+  if (dirty && !await confirmChoice('有未保存的修改，放弃并退出登录？')) return;
+  try {
+    await api('logout', 'POST');
+    $('account-form').reset();
+    showLogin();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+/* ---------- 账号操作 ---------- */
+
+$('account-form').addEventListener('input', () => {
+  dirty = true;
+  $('draft-state').textContent = '有未保存的修改';
+});
+
+$('account-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = $('save-button');
+  const identifier = creating ? null : selected;
+  const options = {
+    online: form.elements.online.checked,
+    offline: form.elements.offline.checked,
+    categories: [...form.querySelectorAll('[name=categories]:checked')].map(el => el.value),
+    campuses: [...form.querySelectorAll('[name=campuses]:checked')].map(el => el.value),
+  };
+  const data = {
+    name: form.elements.name.value.trim(),
+    username: form.elements.username.value.trim(),
+    password: form.elements.password.value,
+    recipient: form.elements.recipient.value.trim(),
+    options,
+    revision: draftRevision,
+  };
+  saving = true;
+  renderRuntime();
+  renderConfig();
+  button.disabled = true;
+  try {
+    const result = await api('accounts' + (identifier ? '/' + identifier : ''), identifier ? 'PUT' : 'POST', data);
+    selected = result.id;
+    creating = false;
+    dirty = false;
+    draftFor = '';
+    form.elements.password.value = '';
+    toast('账号配置已保存。');
+    await refresh();
+  } catch (error) {
+    $('form-error').textContent = error.message;
+    $('reload-config').hidden = error.code !== 'configuration_conflict';
+  } finally {
+    saving = false;
+    renderRuntime();
+    renderConfig();
+  }
+});
+
+$('reload-config').addEventListener('click', async () => {
+  if (!dirty || await confirmChoice('放弃当前输入，加载最新保存的配置？')) {
+    populateForm(current());
+    renderRuntime();
+    renderConfig();
+  }
+});
+
+async function action(name) {
+  const account = current();
+  if (!account) return;
+  const messages = {
+    start: '账号已启动。', stop: '账号已停止。',
+    'test-mail': '测试邮件已被 SMTP 接受，请检查收件箱。',
+  };
+  try {
+    await api(`accounts/${account.id}/${name}`, 'POST');
+    toast(messages[name] ?? '操作已完成。');
+    await refresh();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+$('start-button').addEventListener('click', () => action('start'));
+$('stop-button').addEventListener('click', () => action('stop'));
+$('test-mail-button').addEventListener('click', () => action('test-mail'));
+
+$('delete-button').addEventListener('click', async () => {
+  const account = current();
+  if (!account) return;
+  const extra = dirty ? ' 此账号还有未保存的修改。' : '';
+  if (!await confirmChoice(`删除“${account.name}”的本地凭据、配置和记录？学校已有预约不会取消。${extra}`)) return;
+  try {
+    await api('accounts/' + account.id, 'DELETE');
+    dismissedChallenges.delete(account.id);
+    dirty = false;
+    draftFor = '';
+    toast('账号已删除。');
+    await refresh();
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
+window.addEventListener('beforeunload', event => {
+  if (dirty) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+
+(async () => {
+  try {
+    await enter(await api('session'));
+  } catch (error) {
+    showLogin(error.code === 'authentication_required' ? '' : error.message);
+  }
+})();

@@ -145,7 +145,7 @@ def test_reaching_the_reference_target_keeps_running_and_booking(tmp_path):
     assert school.submitted == ['extra']
     assert events == []
     saved = saved_task(tmp_path)
-    assert saved['version'] == 2 and saved['status'] == 'scanning'
+    assert saved['version'] == 3 and saved['status'] == 'scanning'
     snapshot = saved['health']['progress']
     assert set(snapshot) == {'reserved', 'total', 'missing', 'complete', 'at'}
     assert snapshot['reserved'] == {PSYCHOLOGY: 2, LAW: 2, ART: 2, OTHER: 3}
@@ -240,26 +240,26 @@ def test_salon_with_unknown_conflict_time_still_blocks_new_submissions(tmp_path)
     assert not school.submitted
 
 
-def test_confirmed_salon_hold_keeps_conflict_protection_without_counting(tmp_path):
+def test_confirmed_salon_receipt_blocks_conflicting_lectures_without_counting(tmp_path):
     school = School()
-    assert execute(school, tmp_path) == 130
-    path = tmp_path / 'task.json'
+    school.activities = [lecture(HDLX_DISPLAY=COFFEE_CATEGORY)]
+    settings = Settings(state_dir=tmp_path, categories=GOAL_CATEGORIES + (COFFEE_CATEGORY,))
+    assert execute(school, tmp_path, settings=settings) == 130
+    assert school.submitted == ['one']
     saved = saved_task(tmp_path)
-    now = moment('2026-10-18 12:00:00').timestamp()
-    saved['holds'] = {'coffee-held': dict(
-        start=moment('2030-01-01 10:00:00').timestamp(),
-        end=moment('2030-01-01 11:00:00').timestamp(),
-        since=now, until=now + 600, attempts=0, confirmed=True, category=COFFEE_CATEGORY)}
-    path.write_text(json.dumps(saved))
+    assert saved['confirmed_reservations']['one']['category'] == COFFEE_CATEGORY
+    assert saved['health']['progress']['total'] == 0
+
     school.mine = attended(7)
     school.activities = [lecture('conflicting', HDLX_DISPLAY=OTHER),
                          lecture('safe', HDLX_DISPLAY=OTHER,
                                  KSSJ='2030-01-01 12:00:00', JSSJ='2030-01-01 13:00:00')]
-    assert execute(school, tmp_path) == 130
-    assert school.submitted == ['safe']
+    assert execute(school, tmp_path, settings=settings) == 130
+    assert school.submitted == ['one', 'safe']
     saved = saved_task(tmp_path)
-    assert saved['holds']['coffee-held']['confirmed'] is True
-    assert saved['selection']['activities'][0]['reason'] == 'time_conflict'
+    reasons = {item.get('wid'): item.get('reason')
+               for item in saved['selection']['activities']}
+    assert reasons['conflicting'] == 'time_conflict'
 
 
 @pytest.mark.parametrize('title', ['系统测试讲座', '请勿预约', '购票公告'])
@@ -298,28 +298,19 @@ def test_read_only_check_rejects_structural_history_errors_without_creating_stat
     assert not directory.exists() and not school.submitted
 
 
-def test_legacy_one_success_reopens_without_old_generic_wait(tmp_path):
-    saved = {'version': 1, 'account': hashlib.sha256(b'test-user').hexdigest(),
-             'status': 'done', 'activity': 'old-success', 'cooldowns': {}, 'retry_at': 200}
-    path = tmp_path / 'task.json'
-    path.write_text(json.dumps(saved))
+def test_done_status_in_a_v3_task_keeps_scanning(tmp_path):
     school = School()
-    waits = []
-    def wait(seconds):
-        waits.append(seconds)
-        raise KeyboardInterrupt
-    assert execute(school, tmp_path, clock=lambda: 100, sleep=wait) == 130
-    migrated = json.loads(path.read_text())
-    assert migrated['version'] == 2 and migrated['status'] == 'scanning'
-    # A legacy generic wait has no server-directed marker, so it is clamped to the short schedule.
-    assert not migrated['activity'] and migrated['retry_at'] == 0
-    assert len(waits) == 1 and 4 <= waits[0] <= 6 and school.authenticated
-    saved.update(status='pending', activity='uncertain', retry_at=0)
-    path.write_text(json.dumps(saved))
-    school.mine = attended()
     assert execute(school, tmp_path) == 130
-    assert json.loads(path.read_text())['activity'] == 'uncertain'
-    assert not school.submitted
+    path = tmp_path / 'task.json'
+    saved = saved_task(tmp_path)
+    # A v3 task can still carry the old terminal status; the scan must reset it, not stop.
+    saved.update(status='done', activity='old-success')
+    path.write_text(json.dumps(saved))
+    school.activities = [lecture('extra', HDLX_DISPLAY=OTHER)]
+    assert execute(school, tmp_path) == 130
+    assert school.submitted == ['extra']
+    saved = saved_task(tmp_path)
+    assert saved['status'] == 'scanning' and saved['activity'] == ''
 
 
 class EventHistoryReader:
@@ -354,12 +345,10 @@ class EventHistoryReader:
         reader.queries += 1
         self.polls += 1
         if reader.fail_next:
+            # A failed refresh publishes nothing; the previous snapshot stays in use.
             reader.fail_next = False
-            self.value = Snapshot(rows=self.value.rows, at=self.clock(), error='Timeout',
-                                  reason='network_timeout', failed_at=self.clock(),
-                                  started=self.clock())
-        else:
-            self.value = Snapshot(rows=list(reader.rows), at=self.clock(), started=self.clock())
+            return self.polls
+        self.value = Snapshot(rows=list(reader.rows), at=self.clock(), started=self.clock())
         return self.polls
 
     def snapshot(self):

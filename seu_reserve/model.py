@@ -90,8 +90,8 @@ def conflicting_records(rows: list[dict[str, Any]]) -> bool:
     """Whether one activity ID appears in two different records.
 
     ``progress`` raises ``attendance_record_conflict`` for this condition. Callers that read
-    rows without going through ``progress`` (a pending-submission check, for example) must
-    apply the same rule: contradictory records cannot be success or absence evidence.
+    rows without going through ``progress`` (a console list, for example) must
+    apply the same rule so conflicting rows are never used for selection or display.
     """
     seen: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -155,11 +155,7 @@ def reserved(row: dict[str, Any]) -> bool:
 
 
 def confirmed_reservation(row: dict[str, Any]) -> bool:
-    """A reservation record that may stand as positive evidence of a real reservation.
-
-    Same caliber as ``progress``/``reservation_display``: a withdrawn or unpublished row
-    (``FBZT='-1'``) is not counted there, so it must not confirm a pending submission either.
-    """
+    """An active booked row usable for progress, display and normal conflict checks."""
     return reserved(row) and row.get('FBZT') != '-1'
 
 
@@ -233,20 +229,20 @@ class Lecture:
                 raise ValueError('lecture_schema_unknown') from None
             if closes <= opens or row.get('YY_WID') is not None and not isinstance(row['YY_WID'], str):
                 raise ValueError('lecture_schema_unknown')
-            # Compare the published window with the host clock and use the joined head counts.
+            opens_at = opens.timestamp()
+            school_started = row.get('SFKSYY') in (1, '1')
             if row['FBZT'] != '1':
                 availability = 'not_reservable'
             elif row.get('YY_WID'):
                 availability = 'already_reserved'
+            elif now > closes.timestamp():
+                availability = 'reservation_ended'
+            elif not school_started and now < opens_at + 0.100:
+                availability = 'reservation_not_started'
+            elif taken is not None and capacity is not None and taken >= capacity:
+                availability = 'capacity_full'
             else:
-                if now < opens.timestamp():
-                    availability = 'reservation_not_started'
-                elif now > closes.timestamp():
-                    availability = 'reservation_ended'
-                elif taken is not None and capacity is not None and taken >= capacity:
-                    availability = 'capacity_full'
-                else:
-                    availability = 'candidate'
+                availability = 'candidate'
         else:
             explicit_online = row.get('IS_ONLINE')
             if not isinstance(explicit_online, bool) or row['YYZT'] not in (

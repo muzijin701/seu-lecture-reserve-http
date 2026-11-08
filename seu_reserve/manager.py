@@ -18,13 +18,15 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .accounts import MAIL_KEYS, AccountInput, Accounts, account_environ, account_settings, public_account
-from .app import SELECTION_REASONS, run
+from .app import run
+from .client import BUSINESS_RESPONSE_ENDPOINTS
 from .mail import Mailer, mail_failure_reason
 from .state import (Task, current_error_active, hold_checkpoint, lock_file, open_nofollow,
                     read_json, task_running)
 
 FATAL_ERRORS = {'authentication_rejected', 'credentials_missing', 'configuration_or_state_invalid',
-                'state_invalid', 'account_already_running', 'mail_configuration_invalid', 'ocr_unavailable'}
+                'state_invalid', 'account_already_running', 'mail_configuration_invalid', 'ocr_unavailable',
+                'unexpected_origin'}
 
 
 def worker_main(account: dict[str, Any], root: str, shared: dict[str, str],
@@ -176,8 +178,12 @@ class Manager:
             # A CLI `--account` run owns the same checkpoint and lock; never start a second writer.
             if task_running(self.accounts.state_dir(identifier)):
                 raise ValueError('state_in_use')
-            self._launch(account)
             self.accounts.runtime(identifier, desired=True)
+            try:
+                self._launch(account)
+            except BaseException:
+                self.accounts.runtime(identifier, desired=account['desired'], error=account['error'])
+                raise
             self.retry_at.pop(identifier, None)
             if manual:
                 self.retries[identifier] = 0
@@ -474,7 +480,7 @@ class Manager:
     def snapshot(self, account: dict[str, Any]) -> dict[str, Any]:
         identifier = account['id']
         result = public_account(account)
-        result.update(reservations=None, protections=[])
+        result.update(activities=None, my_activities=None, run_log=[], school_responses={})
         with self.lock:
             worker = self.workers.get(identifier)
             if worker is not None:
@@ -500,36 +506,51 @@ class Manager:
                 error_active = current_error_active(health)
                 health = {**health, 'last_error_active': error_active}
             result['status'] = state.get('status', 'not_started')
-            result['protected'] = bool(state.get('status') == 'pending' or state.get('holds') or state.get('hold'))
             keys = ('phase', 'updated_at', 'last_query_at', 'next_check_at', 'last_error', 'last_error_at',
                     'last_error_active', 'failure_count',
                     'activity_count', 'candidate_count', 'mail_status', 'last_mail_at', 'last_mail_status',
                     'last_mail_error', 'last_mail_event', 'last_mail_duration_seconds', 'progress')
             result['health'] = {key: health[key] for key in keys if isinstance(health, dict) and key in health}
-            selection = state.get('selection', {}).get('activities', [])
-            result['selection'] = [{key: row.get(key) for key in
-                ('title', 'reason', 'reservation_start', 'reservation_end')} for row in selection
-                if isinstance(row, dict) and row.get('reason') in SELECTION_REASONS]
-            display = state.get('reservations')
-            if (isinstance(display, dict) and type(display.get('at')) in (int, float)
-                    and 0 < display['at'] <= 253402214400 and isinstance(display.get('items'), list)):
-                fields = ('wid', 'title', 'category', 'location', 'online', 'start', 'end', 'status')
-                result['reservations'] = dict(at=display['at'], stale=(not result['running']
-                    or time.time() - display['at'] > 30 or error_active),
-                    items=[{key: row.get(key) for key in fields} for row in display['items']
-                           if isinstance(row, dict) and type(row.get('end')) in (int, float)
-                           and row['end'] > time.time()])
-            if state.get('status') == 'pending':
-                result['protections'].append(dict(wid=state.get('activity'), kind='pending',
-                    start=state.get('pending_start'), end=state.get('pending_end')))
-            holds = state.get('holds')
-            for wid, entry in holds.items() if isinstance(holds, dict) else []:
-                if isinstance(entry, dict):
-                    result['protections'].append(dict(wid=wid,
-                        kind='confirmed_hold' if entry.get('confirmed') else 'hold',
-                        start=entry.get('start'), end=entry.get('end')))
+
+            def snapshot_rows(name: str, fields: tuple[str, ...], limit: int) -> dict[str, Any] | None:
+                value = state.get(name)
+                if (not isinstance(value, dict) or type(value.get('at')) not in (int, float)
+                        or not 0 <= value['at'] <= 253402214400
+                        or not isinstance(value.get('rows'), list)):
+                    return None
+                rows = []
+                for row in value['rows'][:limit]:
+                    if not isinstance(row, dict):
+                        continue
+                    rows.append({key: row[key] for key in fields if key in row})
+                return dict(at=value['at'], rows=rows)
+
+            result['activities'] = snapshot_rows(
+                'activities_snapshot',
+                ('wid', 'title', 'category', 'start', 'end', 'location', 'online',
+                 'reservation_start', 'reservation_end', 'availability', 'taken', 'capacity',
+                 'remaining', 'reserved'), 500)
+            result['my_activities'] = snapshot_rows(
+                'my_activities_snapshot',
+                ('wid', 'title', 'category', 'start', 'end', 'location', 'online',
+                 'status', 'counted'), 500)
+            run_log = state.get('run_log', [])
+            if isinstance(run_log, list):
+                fields = ('at', 'kind', 'message', 'endpoint', 'http_status', 'outcome',
+                          'request_not_sent')
+                result['run_log'] = [{key: entry[key] for key in fields if key in entry}
+                                     for entry in run_log[-50:] if isinstance(entry, dict)]
+            responses = state.get('school_responses', {})
+            for endpoint, reply in responses.items() if isinstance(responses, dict) else []:
+                if (endpoint in BUSINESS_RESPONSE_ENDPOINTS and isinstance(reply, dict)
+                        and type(reply.get('at')) in (int, float)
+                        and type(reply.get('http_status')) is int and 'body' in reply):
+                    result['school_responses'][endpoint] = {
+                        key: reply[key] for key in ('at', 'http_status', 'body', 'body_complete')
+                        if key in reply}
         except (OSError, ValueError, AttributeError, TypeError):
-            result.update(status='invalid', protected=True, health={}, selection=[])
+            result.update(status='invalid', health={}, activities=None, my_activities=None,
+                          run_log=[], school_responses={})
         events = []
         try:
             fd = open_nofollow(self.accounts.state_dir(identifier) / 'events.log', os.O_RDONLY)

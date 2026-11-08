@@ -134,6 +134,40 @@ def test_campus_direct_failure_falls_back_to_gateway(tmp_path):
                for _, url, _ in school.requests)
 
 
+@pytest.mark.parametrize('endpoint', ['queryActivityList.do', 'vcode.do'])
+def test_429_is_recorded_as_an_ordinary_failure_without_a_wait(endpoint):
+    """The school never returns a trustworthy Retry-After: 429 is a plain http_failure."""
+
+    class RateLimited(CampusSchool):
+        calls = 0
+
+        def request(self, method, url, **kwargs):
+            if urlsplit(url).path.endswith(endpoint):
+                self.calls += 1
+                self.requests.append((method, url, kwargs))
+                response = requests.Response()
+                response.url = url
+                response.status_code = 429
+                response.headers['Retry-After'] = '30'
+                response._content = b''
+                return response
+            return super().request(method, url, **kwargs)
+
+    school = RateLimited()
+    client = Client(school, {'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+                    interrupted, lambda _: None)
+    client.authenticate()
+    read = client.activities if endpoint == 'queryActivityList.do' else client.captcha
+    with pytest.raises(RemoteError) as first:
+        read()
+    assert str(first.value) == 'http_failure' and first.value.http_status == 429
+    # No client-side pause: the caller decides the next attempt on its own schedule.
+    with pytest.raises(RemoteError) as second:
+        read()
+    assert str(second.value) == 'http_failure' and second.value.http_status == 429
+    assert school.calls == 2
+
+
 class CampusNoService(School):
     def request(self, method, url, **kwargs):
         if method == 'GET' and urlsplit(url).path.endswith('index.do') and not self.authenticated:
@@ -205,7 +239,7 @@ def test_new_background_history_replaces_a_still_cached_history(tmp_path, monkey
 
     monkeypatch.setattr(app_module, 'new_history_poller', new_history_poller)
     school = School()
-    school.activities = [native_activity(opens='2026-10-18 12:00:10')]
+    school.activities = [native_activity(opens='2026-10-18 12:00:10', SFKSYY=0)]
     for key, value in dict(instances=[], rows_override=None, at_offset=0.0,
                            next_rows=school.activities, next_error=None,
                            error_retry_after=0.0, error_server_directed=False,
@@ -294,37 +328,28 @@ class CampusSmsRetryAcrossFallback(CampusSchool):
         return super().request(method, url, **kwargs)
 
 
-def test_sms_cooldown_survives_campus_gateway_fallback(monkeypatch):
+def test_sms_send_failure_is_retried_on_the_next_input_across_campus_fallback(monkeypatch):
     school = CampusSmsRetryAcrossFallback()
-    now = [1000.0]
-    monkeypatch.setattr(client_module.time, 'monotonic', lambda: now[0])
-    answers = [('send', 0.0), ('654321', 0.0), ('send', 0.0), ('send', 60.5), ('654321', 0.0)]
-    pending = list(answers)
+    pending = list(['send', 'send', '654321', 'send', '654321'])
     labels = []
-    attempts_at_wait = []
 
     def prompt(label):
-        if '等待约' in label:
-            attempts_at_wait.append(school.send_attempts)
         labels.append(label)
         if not pending:
             raise AssertionError('unexpected extra prompt call')
-        answer, advance = pending.pop(0)
-        now[0] += advance
-        return answer
+        return pending.pop(0)
 
     events = []
     client = Client(school, {'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
                     prompt, events.append)
     client.authenticate()
-    # One rejected send in the campus login, one accepted send after the cooldown in the
-    # gateway login: the in-cooldown 'send' never reached the school.
-    assert school.send_attempts == 2
-    assert attempts_at_wait == [1]
-    assert any('等待约 60 秒' in label for label in labels)
+    # A failed send is an ordinary reason to prompt again; no countdown is shown and the retry
+    # happens on the very next user input, including after the campus-to-gateway fallback.
+    assert school.send_attempts == 3
     assert events.count('sms_send_failed') == 1
     assert events.count('campus_login_fallback') == 1
-    assert not pending and len(labels) == len(answers)
+    assert not any('等待约' in label or 'Retry-After' in label for label in labels)
+    assert not pending and len(labels) == 5
 
 
 class CampusSmsSendRaises(CampusSchool):
@@ -341,8 +366,6 @@ class CampusSmsSendRaises(CampusSchool):
 
 def test_sms_send_remote_error_has_no_cooldown(monkeypatch):
     school = CampusSmsSendRaises()
-    now = [500.0]
-    monkeypatch.setattr(client_module.time, 'monotonic', lambda: now[0])
     pending = ['send', '654321']
     labels = []
     events = []
@@ -356,9 +379,9 @@ def test_sms_send_remote_error_has_no_cooldown(monkeypatch):
     client = Client(school, {'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
                     prompt, events.append)
     client.authenticate()
-    assert client.sms_retry_at == 0.0
     assert school.send_attempts == 1
     assert events.count('sms_send_failed') == 1
     assert any('短信发送失败' in label for label in labels)
+    assert not any('等待约' in label or 'Retry-After' in label for label in labels)
     # The next user input was consumed normally instead of being discarded or crashing.
     assert not pending

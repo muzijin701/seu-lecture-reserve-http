@@ -85,35 +85,6 @@ def test_normal_readers_book_and_mail_does_not_block_scanning(tmp_path, monkeypa
     assert set(writers) == {'task-owner'}
 
 
-def test_production_wake_path_submits_before_the_pause_interval(tmp_path, monkeypatch):
-    """The real readers' on_update must wake the default work_updated wait.
-
-    With a broken wiring the main thread would sleep the full 6 s scan interval after its first
-    empty pass, so a submission within the short deadline proves the production wake path.
-    """
-    school = School()
-    school.activities = [lecture()]
-    calls = []
-    install_reader_sessions(monkeypatch, school, calls)
-    monkeypatch.setattr(app.random, 'uniform', lambda low, high: high)
-    stopped = threading.Event()
-    result = []
-    started = time.monotonic()
-    thread = threading.Thread(target=lambda: result.append(app.run(
-        app.Settings(state_dir=tmp_path), session=school,
-        environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
-        recognize=lambda _: '1234', stop=stopped.is_set)))
-    thread.start()
-    try:
-        deadline = time.monotonic() + 3
-        while not school.submitted and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert school.submitted == ['one']
-        assert time.monotonic() - started < 3
-    finally:
-        stopped.set()
-        thread.join(4)
-    assert result == [130]
 
 
 def test_phase_switch_keeps_both_reader_threads_and_changes_budgets(tmp_path, monkeypatch):
@@ -121,7 +92,7 @@ def test_phase_switch_keeps_both_reader_threads_and_changes_budgets(tmp_path, mo
     base=time.time()
     school.server_now = datetime.fromtimestamp(base - 30, SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
     opening=datetime.fromtimestamp(base+120,SHANGHAI).strftime('%Y-%m-%d %H:%M:%S')
-    school.activities=[native_activity(opens=opening,closes='2030-01-01 09:00:00')]
+    school.activities=[native_activity(opens=opening,closes='2030-01-01 09:00:00',SFKSYY=0)]
     calls=[]
     install_reader_sessions(monkeypatch,school,calls)
     monkeypatch.setattr(app.random,'uniform',lambda low,high:.02)
@@ -180,7 +151,7 @@ def test_transient_reader_failure_recovers_without_replacing_healthy_threads(tmp
         assert len({ident for _,role,ident,_ in calls if role==name})==1
 
 
-def test_server_wait_parks_both_readers_without_replacing_them(tmp_path,monkeypatch):
+def test_rate_limited_reader_is_an_ordinary_failure_and_keeps_cycling(tmp_path,monkeypatch):
     class LimitedSchool(School):
         limited_at=None
         after=[]
@@ -203,13 +174,14 @@ def test_server_wait_parks_both_readers_without_replacing_them(tmp_path,monkeypa
     runner.start()
     try:
         deadline=time.monotonic()+3
-        while (school.limited_at is None or time.monotonic()<school.limited_at+1.2) and time.monotonic()<deadline:
+        while sum(endpoint=='queryActivityList.do' for endpoint,*_ in calls)<3 and time.monotonic()<deadline:
             time.sleep(.01)
     finally:
         stopped.set();runner.join(4)
     assert school.limited_at is not None
-    assert not any(school.limited_at+.05<t<school.limited_at+.95 for t in school.after)
-    assert any(t>=school.limited_at+1 for t in school.after)
+    # 429 is an ordinary failure: the next read follows on the normal cadence, with no shared wait.
+    later=[t for t in school.after if t>school.limited_at]
+    assert later and min(later)-school.limited_at<.5
     for name in ('activities-reader','history-reader'):
         assert len({ident for _,role,ident,_ in calls if role==name})==1
 
@@ -247,12 +219,12 @@ def test_opening_alert_queues_immediately_after_its_failure_threshold(tmp_path,m
     assert 'notification_deferred' not in (tmp_path/'events.log').read_text()
 
 
-@pytest.mark.parametrize('enabled', [True, False])
-def test_fast_opening_notifies_history_once(tmp_path,monkeypatch,enabled):
+@pytest.mark.parametrize('prewarm', [True, False])
+def test_fast_opening_notifies_history_for_login_and_t8(tmp_path,monkeypatch,prewarm):
     start=moment('2026-10-18 12:00:00').timestamp()
     now=[start+4]
     seed_opening_selection(tmp_path,start='2026-10-18T12:00:10+08:00')
-    row=native_activity(opens='2026-10-18 12:00:10');row.update(YYRS=1, HDZRS=1, _SERVER_NOW='2026-10-18 12:00:00')
+    row=native_activity(opens='2026-10-18 12:00:10');row.update(YYRS=1, HDZRS=1)
     monkeypatch.setattr(app,'ActivityPoller',FakePoller)
     notifications = []
     class History(FakeHistoryPoller):
@@ -261,9 +233,9 @@ def test_fast_opening_notifies_history_once(tmp_path,monkeypatch,enabled):
             return super().request_refresh()
     monkeypatch.setattr(app,'new_history_poller',History)
     for key,value in dict(instances=[],next_rows=[row],rows_override=None,at_offset=0,
-                           next_error=None,next_wake_once=False).items():
+                           next_error=None,next_wake_once=False,withhold=False).items():
         monkeypatch.setattr(FakePoller,key,value)
-    for key,value in dict(rows=[],error=None,reason=None,retry_after=0,server_directed=False).items():
+    for key,value in dict(rows=[],error=None,reason=None,retry_after=0,server_directed=False,starts=0).items():
         monkeypatch.setattr(FakeHistoryPoller,key,value)
     monkeypatch.setattr(app.random,'uniform',lambda lower,upper:.075)
     def wait(seconds):
@@ -273,63 +245,8 @@ def test_fast_opening_notifies_history_once(tmp_path,monkeypatch,enabled):
     monkeypatch.setattr(FakePoller,'on_timeout',wait)
     school=School();school.activities=[row]
     assert execute(school,tmp_path,clock=lambda:now[0],sleep=wait,background_poller=True,
-        settings=app.Settings(state_dir=tmp_path,prewarm=enabled,captcha_prefetch=False))==130
-    assert notifications == (pytest.approx([start+5], abs=.1) if enabled else [])
+        settings=app.Settings(state_dir=tmp_path,prewarm=prewarm,captcha_prefetch=False))==130
+    # The login baseline and the T-8 window are the only refresh events in this scan.
+    assert len(notifications) == 2
+    assert all(abs(value - (start + 4)) < .1 for value in notifications)
     assert not any(url.endswith('queryMyActivityList.do') for _,url,_ in school.requests)
-
-
-def test_each_negative_confirmation_uses_distinct_post_check_queries(tmp_path,monkeypatch):
-    school=School();school.activities=[lecture()];school.submit_timeout=True
-    calls=[]
-    install_reader_sessions(monkeypatch,school,calls)
-    monkeypatch.setattr(app.random,'uniform',lambda lower,upper:.02)
-    monkeypatch.setattr(app,'PENDING_MISS_PAUSE',.02)
-    stopped=threading.Event()
-    result=[]
-    runner=threading.Thread(target=lambda:result.append(app.run(app.Settings(state_dir=tmp_path),
-        session=school,environ={'SEU_USERNAME':'test-user','SEU_PASSWORD':'test-password'},
-        recognize=lambda _:'1234',stop=stopped.is_set)))
-    runner.start()
-    try:
-        deadline=time.monotonic()+3
-        eventfile=tmp_path/'events.log'
-        while time.monotonic()<deadline:
-            if eventfile.exists() and 'reservation_unconfirmed_released' in eventfile.read_text():break
-            time.sleep(.005)
-    finally:
-        stopped.set();runner.join(4)
-    assert result==[130]
-    checks=[r for r in diagnostics_rows(tmp_path) if r['event']=='reservation_checked']
-    assert [r['checks'] for r in checks[:3]]==[1,2,3]
-    assert len({r['check_started_at'] for r in checks[:3]})==3
-    for row in checks:
-        assert row['activities_started_at']>=row['check_started_at']
-        assert row['history_started_at']>=row['check_started_at']
-
-
-def test_wait_learned_while_recycling_history_keeps_the_list_owner(tmp_path, monkeypatch):
-    monkeypatch.setattr(app, 'ActivityPoller', FakePoller)
-    for key, value in dict(instances=[], next_rows=[], rows_override=None, at_offset=0,
-                           next_error=None, next_wake_once=False, on_timeout=None).items():
-        monkeypatch.setattr(FakePoller, key, value)
-    gates = []
-    class StoppedHistory(FakeHistoryPoller):
-        def __init__(self, query, *, gate, **kwargs):
-            super().__init__(query, **kwargs)
-            self.gate = gate
-            gates.append(gate)
-        def start(self):
-            self.running = False
-        def snapshot(self):
-            return None
-        def stop(self, *, join=True):
-            self.gate.record(120)
-    monkeypatch.setattr(app, 'new_history_poller', StoppedHistory)
-    now = [1000.0]
-    def wait(seconds):
-        if gates and gates[0].remaining() > 0:
-            assert FakePoller.instances[0].running
-            raise KeyboardInterrupt
-        now[0] += seconds
-    assert execute(School(), tmp_path, background_poller=True,
-                   clock=lambda: now[0], sleep=wait) == 130

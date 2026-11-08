@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -133,6 +134,62 @@ def test_authenticated_meta_and_public_login_view(web):
     assert client.get('/docs').status_code == 404
 
 
+def test_page_has_fixed_areas_and_the_sms_challenge_modal(web):
+    client, _, _ = web
+    page = client.get('/').text
+    # Account sidebar plus the five fixed main areas all live on the same single page.
+    for area in ('account-area', 'runlog-area', 'config-area', 'activities-area',
+                 'my-activities-area', 'responses-area'):
+        assert f'class="area {area}"' in page
+    for marker in ('id="run-log"', 'id="school-responses"', 'id="account-form"',
+                   'id="activity-list"', 'id="my-activity-list"', '只读区域',
+                   'id="responses-updated"', 'sidebar', 'status-bar'):
+        assert marker in page
+    # The removed decorative heading must not come back.
+    assert 'ADMIN WORKSPACE' not in page and '管控台' not in page
+    # Activities and "my activities" are read-only: no booking/cancel controls exist.
+    assert '取消预约' not in page and '预约按钮' not in page
+    # SMS authentication is a dialog with send/resend, code input and a close button.
+    assert 'id="challenge-dialog"' in page
+    for marker in ('id="send-sms"', 'id="sms-code"', 'id="answer-button"',
+                   '发送／重发短信', '暂时关闭', '切回该账号时会再次弹出'):
+        assert marker in page
+
+
+def test_web_sms_challenge_flow_uses_the_answer_route(web):
+    client, accounts, manager = web
+    identifier = client.post('/api/accounts', json=account_data().model_dump()).json()['id']
+    assert client.post(f'/api/accounts/{identifier}/start', json={}).status_code == 200
+    worker = manager.workers[identifier]
+    challenge = 'c' * 32
+    worker.updates.put(dict(type='challenge', id=challenge, kind='sms',
+                            label='需要六位短信验证码'))
+    listed = client.get('/api/accounts').json()
+    entry = next(item for item in listed if item['id'] == identifier)
+    assert entry['challenge'] == {'id': challenge, 'kind': 'sms',
+                                  'label': '需要六位短信验证码'}
+    # "发送／重发短信" is the answer route with answer=send; the modal needs no extra route.
+    sent = client.post(f'/api/accounts/{identifier}/answer',
+                       json={'challenge': challenge, 'answer': 'send'})
+    assert sent.status_code == 200
+    assert worker.commands.get_nowait() == {'id': challenge, 'answer': 'send'}
+    # One answer consumes the challenge; a later answer or send is a safe conflict.
+    expired = client.post(f'/api/accounts/{identifier}/answer',
+                          json={'challenge': challenge, 'answer': '654321'})
+    assert expired.status_code == 409 and expired.json()['detail'] == 'challenge_expired'
+    assert client.post(f'/api/accounts/{identifier}/send-sms', json={}).status_code == 409
+    # A malformed code is rejected without reaching the worker; a six-digit answer arrives.
+    worker.updates.put(dict(type='challenge', id=challenge, kind='sms',
+                            label='需要六位短信验证码'))
+    invalid = client.post(f'/api/accounts/{identifier}/answer',
+                          json={'challenge': challenge, 'answer': '12'})
+    assert invalid.status_code == 409 and invalid.json()['detail'] == 'invalid_answer'
+    answered = client.post(f'/api/accounts/{identifier}/answer',
+                           json={'challenge': challenge, 'answer': '654321'})
+    assert answered.status_code == 200
+    assert worker.commands.get_nowait() == {'id': challenge, 'answer': '654321'}
+
+
 def test_authenticated_requests_never_echo_credentials(web):
     client, _, _ = web
     assert client.get('/api/accounts').json() == []
@@ -174,7 +231,7 @@ def test_non_get_requests_enforce_origin_content_type_and_length(web):
     assert client.get('/api/accounts').status_code == 200
 
 
-def test_account_crud_identity_restart_and_delete_protection(web):
+def test_account_crud_identity_restart_and_delete_clears_checkpoint(web):
     client, accounts, manager = web
     payload = account_data().model_dump()
     identifier = client.post('/api/accounts', json=payload).json()['id']
@@ -191,22 +248,10 @@ def test_account_crud_identity_restart_and_delete_protection(web):
     assert edited.status_code == 409 and edited.json()['detail'] == 'account_identity_immutable'
     assert manager.workers[identifier] is before_invalid_edit
     assert client.post(f'/api/accounts/{identifier}/stop', json={}).status_code == 200
+    # The old pending/protection concept is gone: a stopped account's checkpoint is deleted with
+    # the account, while a checkpoint lock held by another writer still refuses the deletion.
     task = Task(accounts.state_dir(identifier), '10001')
-    task.data.update(status='pending', activity='synthetic-activity')
-    task.save()
-    task.close()
-    protected = client.request('DELETE', f'/api/accounts/{identifier}', json={})
-    assert protected.status_code == 409 and protected.json()['detail'] == 'reservation_protected'
-    assert accounts.get(identifier)['id'] == identifier
-    task = Task(accounts.state_dir(identifier), '10001')
-    task.data.update(status='scanning', activity='',
-                     holds={'synthetic': {'start': 1.0, 'end': 2.0, 'since': 1.0, 'until': 2.0,
-                                          'attempts': 0, 'confirmed': False}})
-    task.save()
-    task.close()
-    assert client.request('DELETE', f'/api/accounts/{identifier}', json={}).status_code == 409
-    task = Task(accounts.state_dir(identifier), '10001')
-    task.data['holds'] = {}
+    task.data.update(status='scanning', activity='')
     task.save()
     task.close()
     assert client.request('DELETE', f'/api/accounts/{identifier}', json={}).status_code == 200
@@ -351,6 +396,41 @@ def test_start_failure_during_open_keeps_desired_intent(tmp_path, monkeypatch):
     assert accounts.get(account['id'])['desired'] is True
 
 
+def test_start_does_not_launch_worker_when_saving_intent_fails(tmp_path, monkeypatch):
+    accounts = Accounts(tmp_path)
+    identifier = accounts.create(account_data())['id']
+    manager = make_manager(accounts)
+
+    def fail_to_save(*args, **kwargs):
+        raise sqlite3.OperationalError('synthetic write failure')
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(accounts, 'runtime', fail_to_save)
+            with pytest.raises(sqlite3.OperationalError):
+                manager.start(identifier)
+        assert identifier not in manager.workers
+        assert accounts.get(identifier)['desired'] is False
+    finally:
+        manager.close()
+
+
+def test_manual_launch_failure_restores_prior_start_intent(tmp_path, monkeypatch):
+    accounts = Accounts(tmp_path)
+    identifier = accounts.create(account_data())['id']
+    accounts.runtime(identifier, desired=False, error='restart_exhausted')
+    manager = make_manager(accounts)
+
+    def fail_to_launch(_account):
+        raise OSError('synthetic launch failure')
+
+    monkeypatch.setattr(manager, '_launch', fail_to_launch)
+    with pytest.raises(OSError):
+        manager.start(identifier)
+    account = accounts.get(identifier)
+    assert account['desired'] is False and account['error'] == 'restart_exhausted'
+
+
 @pytest.mark.parametrize('reason', ['account_already_running', 'service_stopping'])
 def test_benign_start_failures_do_not_change_desired_intent(tmp_path, monkeypatch, reason):
     accounts = Accounts(tmp_path)
@@ -484,7 +564,7 @@ def test_ten_real_spawned_processes_are_isolated(tmp_path):
         manager.close()
 
 
-def test_stop_before_submission_uses_existing_engine_checkpoint(tmp_path):
+def test_stop_during_a_round_is_observed_at_the_next_round(tmp_path):
     from seu_reserve.app import Settings, run
     from test_app import School, lecture
     stopping = [False]
@@ -501,7 +581,9 @@ def test_stop_before_submission_uses_existing_engine_checkpoint(tmp_path):
     result = run(Settings(state_dir=tmp_path), session=school, stop=lambda: stopping[0],
                  environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'synthetic'},
                  recognize=lambda _: '1234', background_poller=False)
-    assert result == 130 and school.submitted == []
+    # Control state is checked once at the beginning of each round: a stop requested while the
+    # list request is in flight is observed at the next round, not inside this one.
+    assert result == 130 and school.submitted == ['one']
     assert json.loads((tmp_path / 'task.json').read_text())['status'] == 'scanning'
 
 
@@ -833,31 +915,67 @@ def test_stale_configuration_does_not_stop_or_overwrite_running_account(web):
     assert accounts.get(identifier)['name'] == 'first update'
 
 
-def test_reservation_snapshot_is_local_and_protection_is_separate(tmp_path):
+def test_snapshot_exposes_only_the_five_read_only_areas(tmp_path):
     accounts = Accounts(tmp_path)
     account = accounts.create(account_data())
+    now = time.time()
+    activity_row = dict(
+        wid='lecture-1', title='synthetic lecture',
+        category='人文与科学素养系列讲座_心理健康', start=now + 300, end=now + 400,
+        location='九龙湖校区', online=False, reservation_start=now + 100,
+        reservation_end=now + 200, availability='candidate', taken=1, capacity=2,
+        remaining=1, reserved=False, password=SECRET)
+    mine_row = dict(
+        wid='booked', title='synthetic lecture', category='人文与科学素养系列讲座_心理健康',
+        start=now + 300, end=now + 400, location='九龙湖校区', online=True,
+        status='reserved', counted=True, password=SECRET)
+    run_log = [dict(at=now + index, kind='notice', message=f'msg {index}',
+                    endpoint='queryActivityList.do', http_status=200, outcome='noted',
+                    request_not_sent=False, private=SECRET) for index in range(50)]
+    responses = {
+        'vcode.do': dict(at=now, http_status=200, body_complete=True,
+                         body={'code': 0, 'datas': 'data:image/png;base64,synthetic'},
+                         private=SECRET),
+        'not-an-endpoint.do': dict(at=now, http_status=200, body_complete=True,
+                                   body={'secret': SECRET}),
+    }
     task = Task(accounts.state_dir(account['id']), account['username'])
-    task.data.update(status='pending', activity='unconfirmed', pending_start=time.time()+100,
-                     pending_end=time.time()+200,
-                     holds=None,
-                     reservations={'at': time.time(), 'items': [dict(wid='booked', title='synthetic lecture',
-                         start=time.time()+300, end=time.time()+400, status='reserved', password=SECRET)]})
+    task.data.update(status='scanning', activity='',
+                     activities_snapshot=dict(at=now, rows=[activity_row]),
+                     my_activities_snapshot=dict(at=now - 1, rows=[mine_row]),
+                     run_log=run_log, school_responses=responses)
     task.save()
     task.close()
     manager = make_manager(accounts)
     snapshot = manager.snapshot(account)
-    assert snapshot['reservations']['stale'] is True
-    assert snapshot['reservations']['items'][0]['wid'] == 'booked'
+    assert snapshot['activities']['at'] == now
+    assert snapshot['activities']['rows'] == [{
+        key: activity_row[key] for key in (
+            'wid', 'title', 'category', 'start', 'end', 'location', 'online',
+            'reservation_start', 'reservation_end', 'availability', 'taken',
+            'capacity', 'remaining', 'reserved')}]
+    assert snapshot['my_activities'] == dict(at=now - 1, rows=[{
+        key: mine_row[key] for key in (
+            'wid', 'title', 'category', 'start', 'end', 'location', 'online',
+            'status', 'counted')}])
+    assert snapshot['run_log'][-1]['message'] == 'msg 49'
+    assert all('private' not in entry for entry in snapshot['run_log'])
+    assert list(snapshot['school_responses']) == ['vcode.do']
+    assert snapshot['school_responses']['vcode.do']['body']['datas'] == 'data:image/png;base64,synthetic'
+    assert 'private' not in snapshot['school_responses']['vcode.do']
+    for removed in ('reservations', 'protections', 'last_submission_reply', 'last_submission_error'):
+        assert removed not in snapshot
     assert SECRET not in json.dumps(snapshot)
-    assert snapshot['protections'][0]['wid'] == 'unconfirmed'
-    assert manager.snapshot(accounts.create(account_data('10002')))['reservations'] is None
+    other = manager.snapshot(accounts.create(account_data('10002')))
+    assert other['activities'] is None and other['my_activities'] is None
+    assert other['run_log'] == [] and other['school_responses'] == {}
 
 
 def test_existing_catalogue_gains_revision_without_touching_checkpoint(tmp_path):
     accounts = Accounts(tmp_path)
     account = accounts.create(account_data())
     task = Task(accounts.state_dir(account['id']), account['username'])
-    task.data.update(status='pending', activity='synthetic-pending')
+    task.data.update(status='scanning', activity='synthetic-activity')
     task.save()
     task.close()
     before = (accounts.state_dir(account['id']) / 'task.json').read_bytes()
@@ -879,45 +997,48 @@ def test_web_without_admin_configuration_refuses_before_creating_data(tmp_path, 
     assert not (tmp_path / 'data').exists()
 
 
-def test_reservation_snapshot_freshness_tracks_running_state_and_query_failures(tmp_path):
+def test_snapshot_views_are_local_snapshots_independent_of_health(tmp_path):
     accounts = Accounts(tmp_path)
     account = accounts.create(account_data())
     directory = accounts.state_dir(account['id'])
     now = time.time()
-    task = Task(directory, account['username'])
-    task.data['reservations'] = {'at': now, 'items': [dict(
+    mine_row = dict(
         wid='booked', title='synthetic lecture', category='人文与科学素养系列讲座_心理健康',
-        location='九龙湖校区', online=False, start=now + 300, end=now + 400, status='reserved')]}
+        location='九龙湖校区', online=False, start=now + 300, end=now + 400,
+        status='reserved', counted=True)
+    task = Task(directory, account['username'])
+    task.data['my_activities_snapshot'] = dict(at=now, rows=[mine_row])
     task.save()
     task.close()
     manager = make_manager(accounts)
     manager.start(account['id'])
     try:
-        fresh = manager.snapshot(account)
-        assert fresh['running'] is True
-        assert fresh['reservations']['stale'] is False
-        assert fresh['reservations']['items'][0]['wid'] == 'booked'
+        listed = manager.snapshot(account)
+        assert listed['running'] is True
+        # The console shows the local read-only snapshot; no stale/protection derivation exists.
+        assert listed['my_activities']['at'] == now
+        assert listed['my_activities']['rows'][0]['wid'] == 'booked'
+        assert listed['activities'] is None
+        assert 'reservations' not in listed and 'protections' not in listed
+
+        # A current error changes only health; the read-only views keep the school's last rows.
         task = Task(directory, account['username'])
         task.data['health'] = {'last_error': 'network_timeout', 'last_error_active': True,
                                'failure_count': 0}
         task.save()
         task.close()
-        # A current error keeps the last good display but marks it stale; items are not dropped.
-        stale = manager.snapshot(account)
-        assert stale['health']['last_error_active'] is True
-        assert stale['reservations']['stale'] is True
-        assert stale['reservations']['at'] == now
-        assert [row['wid'] for row in stale['reservations']['items']] == ['booked']
+        errored = manager.snapshot(account)
+        assert errored['health']['last_error_active'] is True
+        assert errored['my_activities'] == listed['my_activities']
 
-        # Older checkpoints lack the explicit flag; the timestamp fallback must still surface it.
+        # A malformed view degrades to null instead of breaking the whole account list.
         task = Task(directory, account['username'])
-        task.data['health'] = {'last_error': 'network_timeout', 'last_error_at': now + 1,
-                               'last_query_at': now, 'failure_count': 0}
+        task.data['activities_snapshot'] = {'at': 'bad', 'rows': []}
         task.save()
         task.close()
-        legacy = manager.snapshot(account)
-        assert legacy['health']['last_error_active'] is True
-        assert legacy['reservations']['stale'] is True
+        malformed = manager.snapshot(account)
+        assert malformed['activities'] is None
+        assert malformed['my_activities'] is not None
     finally:
         manager.close()
 

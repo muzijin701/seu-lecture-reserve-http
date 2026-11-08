@@ -1,6 +1,10 @@
 # 2026-11-04 19:00 双账号开抢监控
 
-本场两个账号都未提交预约。下文保留当时的时间线和故障证据；后续改了什么、哪些已验证、哪些仍未知，见[当前验证状态](2026-11-05-prep-history-goal.md)。日常操作以[使用指南](../usage.md)和[当前查询策略](../thread-query-strategy.md)为准。
+[文档导航](../README.md) · [当前验证状态](2026-11-05-prep-history-goal.md) · [现行查询策略](../thread-query-strategy.md)
+
+> 历史记录：以下版本、参数和结果保留当时原貌，不能作为当前配置或验收结论。
+
+本场两个账号均未提交预约。下文保留时间线与故障证据；下一场对照见 [11 月 5 日记录](2026-11-05-live-opening.md)。
 
 部署版本 **8bfcd73**，路径 `/root/projects/seu-lecture-reserve-http`，SSH 别名 `volcengine`。服务器源码与本地实现按文本核对一致（文件行尾不同），Git 工作区干净；systemd 主进程 684124，自 18:41:16 运行，观察前后 `NRestarts=0`、服务 active，NTP 已同步。
 

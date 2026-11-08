@@ -3,7 +3,7 @@ import threading
 
 import pytest
 
-from seu_reserve.runtime import CaptchaWorker, LocalLogs, PreparedCaptcha, WorkSignal
+from seu_reserve.runtime import CaptchaSupply, CaptchaWorker, LocalLogs, PreparedCaptcha, WorkSignal
 
 
 def test_publication_between_consumption_and_wait_is_not_lost():
@@ -78,6 +78,40 @@ def test_preparation_failure_returns_to_the_owner():
         assert job.result().code == '1234'
     finally:
         job.close()
+
+
+def test_captcha_supply_retries_and_refills_after_use_or_expiry():
+    now = [1000.0]
+    fetched = []
+    updated = threading.Event()
+
+    def fetch(_):
+        fetched.append(threading.current_thread())
+        if len(fetched) == 1:
+            return None
+        return PreparedCaptcha(str(len(fetched)), now[0], 0, 0, None, False)
+
+    supply = CaptchaSupply(fetch, clock=lambda: now[0], max_age=270,
+                           on_update=updated.set, on_exit=lambda: None)
+    try:
+        assert updated.wait(1)
+        code = supply.peek()
+        assert code is not None and code.code == '2'
+        updated.clear()
+        assert supply.take(code)
+        assert supply.peek() is None
+        supply.used()
+        assert updated.wait(1)
+        assert supply.peek().code == '3'
+        updated.clear()
+        now[0] += 270
+        supply.peek()
+        assert updated.wait(1)
+        assert supply.peek().code == '4'
+        assert len(set(fetched)) == 1
+    finally:
+        supply.stop()
+        supply.join()
 
 
 def test_logs_reuse_safe_descriptors_and_flush_complete_concurrent_lines(tmp_path, monkeypatch):

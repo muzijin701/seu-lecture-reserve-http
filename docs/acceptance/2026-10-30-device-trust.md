@@ -1,6 +1,8 @@
 # 2026-10-30 设备信任（记住此设备）验证记录
 
-这是一次历史样本，只能说明该账号当时的设备信任结果，不保证其他账号或未来一直免短信。现在的配置看[使用指南](../usage.md#配置)。
+[文档导航](../README.md) · [当前验证状态](2026-11-05-prep-history-goal.md) · [现行查询策略](../thread-query-strategy.md)
+
+> 历史记录：以下版本、参数和结果保留当时原貌，不能作为当前配置或验收结论。
 
 本文记录可选“记住此设备”（`SEU_TRUST_DEVICE`）在 2026-10-30 的本机真实验证，供后续排查和验收使用。当前使用步骤见[使用指南](../usage.md)，需求见[业务规则](../requirements.md)，会话有效期观测见[2026-10-29 本机实战](2026-10-29-live-run.md)。
 
@@ -26,7 +28,7 @@
 | 尝试 1 | `cbad3b2` | 开启 `SEU_TRUST_DEVICE=true`；首次 `--check` 发送 `rememberTrustDevice` 与本地 `fingerPrint`，按提示完成短信验证 | 紧接着在新进程运行的第二次 `--check` **仍要求短信** → 仅发送指纹字段不足以免短信 |
 | 尝试 2 | `ac38ee8` | 开启 `SEU_TRUST_DEVICE=true`；首次 `--check` 照常通过密码＋短信完成，成功后状态目录出现 `trust-cookies.json`；等待约 60 秒以上，再次在新进程运行 `--check` | **未要求短信**，输出 `event=read_only_complete` → 本账号／本机单样本验证 Cookie 静默登录可用 |
 
-## 机制（当前实现）
+## 当时的机制
 
 - 信任字段：开启时 CAS 登录请求发送 `rememberTrustDevice: true` 与稳定 `fingerPrint`；指纹为状态目录 `device-fingerprint` 中的 `stable_<32 位十六进制>`（`0600`，随机生成，缺失、损坏或不可读时重新生成）。
 - Cookie 持久化：登录成功后将域名以 `seu.edu.cn` 结尾的 Cookie 原子写入 `trust-cookies.json`（同目录临时文件 + `os.replace`，`0600`，仅保存 name／value／domain／path／secure／expires；过期项在读取时丢弃）。本机保存的文件中观察到学校签发的 `TRUST_DEVICE`（`auth.seu.edu.cn`、`secure`，单样本有效期约 30 天）以及 `TGT`／`JSESSIONID` 等；有效期与轮换以学校实际为准，本文不记录任何 Cookie 值。

@@ -9,7 +9,10 @@ from pathlib import Path
 from queue import SimpleQueue
 from typing import TextIO
 
+from .client import AuthenticationExpired, AuthenticationRejected, BusinessRejected
 from .state import open_nofollow
+
+EVENT_ATTEMPTS = 3
 
 
 class WorkSignal:
@@ -54,6 +57,7 @@ class PreparedCaptcha:
     ocr_seconds: float
     connect_seconds: float | None
     expired: bool
+    source: str = 'fresh'
 
 
 class CaptchaWorker:
@@ -108,6 +112,106 @@ class CaptchaWorker:
             self._current.cancel()
         self._jobs.put(None)
         # HTTP owns a deadline; never close/reuse the lent session while it is still in flight.
+        self._thread.join()
+
+
+class CaptchaSupply:
+    """Maintain one unused code and refill it after expiry or a finished submission."""
+
+    def __init__(self, fetch: Callable[[threading.Event], PreparedCaptcha | None], *,
+                 clock: Callable[[], float], max_age: float,
+                 on_update: Callable[[], None] | None, on_exit: Callable[[], None]):
+        self._condition = threading.Condition()
+        self._code: PreparedCaptcha | None = None
+        self._in_use = False
+        self._stopped = threading.Event()
+        self._clock, self._max_age = clock, max_age
+        self.error: Exception | None = None
+        self.failed_since: float | None = None
+        self.exhausted = False
+        self._attempts = 0
+
+        def run() -> None:
+            try:
+                while True:
+                    with self._condition:
+                        while not self._stopped.is_set():
+                            if self._in_use or self.exhausted:
+                                self._condition.wait()
+                            elif self._code is not None:
+                                remaining = self._code.at + self._max_age - clock()
+                                if 0 < remaining <= self._max_age:
+                                    self._condition.wait(remaining)
+                                else:
+                                    self._code = None
+                            else:
+                                break
+                        if self._stopped.is_set():
+                            return
+                    try:
+                        code = fetch(self._stopped)
+                    except (AuthenticationExpired, AuthenticationRejected, BusinessRejected):
+                        with self._condition:
+                            self.exhausted = True
+                        continue
+                    with self._condition:
+                        if self._stopped.is_set():
+                            return
+                        self._code = code
+                        if code is not None:
+                            self.failed_since = None
+                            self._attempts = 0
+                        elif self.failed_since is None:
+                            self.failed_since = clock()
+                        if code is None:
+                            self._attempts += 1
+                            self.exhausted = self._attempts >= EVENT_ATTEMPTS
+                    if code is not None and on_update is not None:
+                        on_update()
+            except Exception as exc:
+                self.error = exc
+                if on_update is not None:
+                    on_update()
+            finally:
+                on_exit()
+
+        self._thread = threading.Thread(target=run, name='captcha-worker', daemon=True)
+        self._thread.start()
+
+    def peek(self) -> PreparedCaptcha | None:
+        with self._condition:
+            code = self._code
+            if code is not None and 0 <= self._clock() - code.at < self._max_age:
+                return code
+            self._condition.notify()
+            return None
+
+    def request_refresh(self) -> None:
+        with self._condition:
+            if self.exhausted:
+                self._attempts = 0
+                self.exhausted = False
+                self._condition.notify()
+
+    def take(self, code: PreparedCaptcha) -> bool:
+        with self._condition:
+            if self._code is not code or not 0 <= self._clock() - code.at < self._max_age:
+                return False
+            self._code = None
+            self._in_use = True
+            return True
+
+    def used(self) -> None:
+        with self._condition:
+            self._in_use = False
+            self._condition.notify()
+
+    def stop(self) -> None:
+        with self._condition:
+            self._stopped.set()
+            self._condition.notify()
+
+    def join(self) -> None:
         self._thread.join()
 
 

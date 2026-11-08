@@ -71,9 +71,9 @@ def test_query_failure_mail_failure_and_recovery_are_visible_without_repeats(tmp
             raise KeyboardInterrupt
     assert execute(school, tmp_path, notify=notify, sleep=wait, clock=lambda: now) == 130
     assert messages == ['query_failure']
-    assert [entry['failure_count'] for entry in states[:5]] == [1, 2, 3, 4, 5]
+    # 503 is retried at the normal cadence; it does not enter a backoff phase.
+    assert all(entry['phase'] != 'backoff' for entry in states)
     assert states[0]['last_error_active'] is True
-    assert all(entry['phase'] == 'backoff' for entry in states)
     assert states[0]['last_query_at'] == 0
     assert snapshot(tmp_path)['mail_status'] == 'failed'
     assert 'SECRET' not in (tmp_path / 'task.json').read_text()
@@ -148,7 +148,7 @@ def test_unconfirmed_submissions_are_recorded_but_not_mailed(tmp_path):
     school = School()
     school.activities = [lecture('one'), lecture('two',
         KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00')]
-    school.submit_replies = [{'code': -1}, {'code': -1}]
+    school.submit_replies = [{}, {}]
     events = []
     assert execute(school, tmp_path, notify=events.append) == 130
     assert events == []
@@ -158,35 +158,9 @@ def test_unconfirmed_submissions_are_recorded_but_not_mailed(tmp_path):
     assert events == []
     assert school.submitted == ['one', 'two']
     log = (tmp_path / 'events.log').read_text()
-    assert log.count('event=reservation_unconfirmed') == 2
-    assert 'event=reservation_succeeded' in log
+    assert log.count('event=reservation_unconfirmed') == 0
+    assert 'event=reservation_succeeded' not in log
     assert snapshot(tmp_path)['phase'] == 'stopped'
-
-
-def test_successful_pending_query_breaks_consecutive_failure_count(tmp_path):
-    import requests
-    class PendingSchool(School):
-        pending_reads = 0
-        def request(self, method, url, **kwargs):
-            if url.endswith('queryMyActivityList.do') and self.submitted:
-                self.pending_reads += 1
-                if self.pending_reads in (1, 2, 4):
-                    raise requests.Timeout('SECRET timeout')
-            return super().request(method, url, **kwargs)
-    school = PendingSchool()
-    school.activities = [lecture()]
-    school.submit_replies = [{'code': -1}]
-    events, waits = [], []
-    def wait(seconds):
-        waits.append(seconds)
-        if len(waits) == 3:
-            raise KeyboardInterrupt
-    assert execute(school, tmp_path, notify=events.append, sleep=wait) == 130
-    assert all(4 <= seconds <= 6 for seconds in waits[:2])
-    assert waits[2] == 2
-    assert events == []
-    assert 'event=reservation_unconfirmed' in (tmp_path / 'events.log').read_text()
-    assert snapshot(tmp_path)['failure_count'] == 0
 
 
 @pytest.mark.parametrize('changes', [

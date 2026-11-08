@@ -19,24 +19,25 @@ from typing import Any
 from dotenv import dotenv_values
 from dotenv.parser import parse_stream
 
-from .app import SELECTION_REASONS, Settings, resolve_pending, run
+from .app import Settings, run
 from .mail import Mailer, mail_failure_reason, mail_history
 from .model import SHANGHAI
 from .state import Task, current_error_active, read_json, task_running
 
 
 def show_status(directory: Path) -> None:
-    try:
-        saved = read_json(directory / 'task.json')
-    except FileNotFoundError:
+    path = directory / 'task.json'
+    if path.exists():
+        saved = read_json(path)
+        if not isinstance(saved, dict):
+            raise ValueError('invalid_state')
+        if type(saved.get('version')) is not int or saved['version'] != 3:
+            raise ValueError('invalid_state')
+    else:
         saved = {}
-    if not isinstance(saved, dict):
-        raise ValueError('invalid_state')
     status = saved.get('status', 'not_started')
-    if status not in ('not_started', 'scanning', 'pending', 'done'):
+    if status not in ('not_started', 'scanning', 'done'):
         raise ValueError('invalid_state')
-    if saved.get('version') == 1 and status == 'done':
-        status = 'legacy_completed'
     print('status=' + status)
     running = task_running(directory)
     print('process_running=' + str(running).lower())
@@ -95,7 +96,7 @@ def show_status(directory: Path) -> None:
             or not 0 <= selection['updated_at'] <= 253402214400
             or not isinstance(selection.get('activities'), list)
             or any(not isinstance(item, dict) or not isinstance(item.get('title'), str)
-                   or not isinstance(item.get('reason'), str) or item['reason'] not in SELECTION_REASONS
+                   or not isinstance(item.get('reason'), str)
                    or any(item.get(key) is not None and (not isinstance(item[key], str)
                           or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00', item[key]))
                           for key in ('reservation_start', 'reservation_end'))
@@ -176,14 +177,12 @@ def load_recognizer() -> Any:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Reserve SEU lectures; reference goal: 8 valid reservations, including law, art and mental health. Keep running until stopped.')
     parser.add_argument('--config', type=Path, help='dotenv file (default: .env in the current directory)')
-    parser.add_argument('--account', help='managed school account (card number or internal ID)')
+    parser.add_argument('--account', required=True, help='managed school account (card number or internal ID)')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true', help='authenticate, explain lecture selection and fetch captcha without submitting or saving a task')
     mode.add_argument('--new-task', action='store_true', help='compatibility: recheck a completed goal (normal startup also rechecks)')
     mode.add_argument('--status', action='store_true', help='show local task status and private selection details without network access')
     mode.add_argument('--test-mail', action='store_true', help='send one test email without school login or reservations')
-    mode.add_argument('--resolve-pending', action='store_true',
-                      help='interactively verify an unconfirmed submission and clear it only after explicit confirmation')
     args = parser.parse_args(argv)
     if not args.status:
         print('SEU Lecture Reserve HTTPS | by MuZiJin701\n'
@@ -211,10 +210,10 @@ def main(argv: list[str] | None = None) -> int:
             account_identifier = account['id']
             settings = account_settings(account, catalogue.state_dir(account['id']))
             if not args.status:
-                # --check and --resolve-pending never send mail; do not let a broken shared SMTP
-                # configuration block read-only checks or pending resolution.
+                # --check never sends mail; do not let a broken shared SMTP
+                # configuration block read-only checks.
                 environ = account_environ(account, environ,
-                                          mail=not (args.check or args.resolve_pending))
+                                          mail=not args.check)
         if args.status:
             show_status(settings.state_dir)
             return 0
@@ -234,25 +233,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print('event=test_mail_accepted', flush=True)
             return 0
-        if args.resolve_pending and not sys.stdin.isatty():
-            print('event=interactive_terminal_required', flush=True)
-            return 1
-        if not sys.stdin.isatty() and any(not environ.get(key) for key in ('SEU_USERNAME', 'SEU_PASSWORD')):
-            print('event=credentials_require_terminal', flush=True)
-            return 1
-        for key, label in (('SEU_USERNAME', '一卡通号：'), ('SEU_PASSWORD', '密码：')):
-            if not environ.get(key):
-                environ[key] = getpass(label)
-        if not args.account and (data_root / 'accounts.sqlite3').exists():
-            if any(entry['username'] == environ['SEU_USERNAME'] for entry in Accounts(data_root).list()):
-                print('event=account_managed_use_account', flush=True)
-                return 1
         if not args.check and task_running(settings.state_dir):
             # Another reservation loop owns this checkpoint; never start a second writer.
             print('event=state_in_use', flush=True)
             return 1
-        if args.resolve_pending:
-            return resolve_pending(settings, environ=environ)
         account_task: Task | None = None
 
         def discard_checkpoint() -> None:
@@ -260,7 +244,7 @@ def main(argv: list[str] | None = None) -> int:
 
             Deleting after releasing the lock could remove a checkpoint another instance wrote in
             the gap. ``Task.created_checkpoint`` is decided under the lock, so a checkpoint that
-            already existed there (including a pending submission written by a previous instance)
+            already existed there (including a checkpoint written by another instance)
             is never removed. The state directory may keep its lock file; an empty directory is
             not a checkpoint.
             """
@@ -296,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 settings = account_settings(current, catalogue.state_dir(current['id']))
                 environ = account_environ(current, shared_environ,
-                                          mail=not (args.check or args.resolve_pending))
+                                          mail=not args.check)
             except ValueError:
                 discard_checkpoint()
                 raise

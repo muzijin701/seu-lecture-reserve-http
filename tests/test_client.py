@@ -21,8 +21,8 @@ from cryptography.x509.oid import NameOID
 from urllib3.exceptions import ProtocolError
 
 from seu_reserve import client as client_module
-from seu_reserve.client import (Client, DEADLINE_POOLS, ENTRY, GATEWAY, GatewayIPAdapter,
-                                RemoteError, install_deadline_pools)
+from seu_reserve.client import (AuthenticationExpired, Client, DEADLINE_POOLS, ENTRY, GATEWAY,
+                                GatewayIPAdapter, RemoteError, install_deadline_pools)
 from seu_reserve.state import (FINGERPRINT_FILE, TRUST_COOKIES_FILE, load_trust_cookies,
                                save_trust_cookies)
 
@@ -278,7 +278,23 @@ def test_client_request_bounds_dns_with_the_request_budget(monkeypatch):
             client.request('GET', ENTRY)
         elapsed = time.monotonic() - started
     assert str(error.value) == 'connect_timeout'
+    assert error.value.request_not_sent
     assert elapsed < 0.25
+
+
+def test_tls_timeout_marks_request_unsent_without_diagnostics(monkeypatch):
+    with socket.socket() as listener, requests.Session() as session:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        session.trust_env = False
+        monkeypatch.setattr(client_module, '_bounded_create_connection',
+                            lambda *_args, **_kwargs: socket.create_connection(listener.getsockname()))
+        client = Client(session, {}, input, lambda _: None)
+        client.timeout = 0.1
+        with pytest.raises(RemoteError) as error:
+            client.request('POST', ENTRY)
+    assert str(error.value) == 'network_timeout'
+    assert error.value.request_not_sent
 
 
 def test_dns_resolution_cache_avoids_repeated_lookups(monkeypatch):
@@ -482,31 +498,26 @@ def client_returning(response):
     return Client(Session(), {}, input, lambda _: None)
 
 
-@pytest.mark.parametrize('status, reason, header, retry_after', [
-    (429, 'server_backoff', '120', 120.0),
-    (502, 'service_unavailable', '2', 2.0),
-    (503, 'service_unavailable', '3', 3.0),
-    (504, 'service_unavailable', None, 0.0),
-    (500, 'server_backoff', '7', 7.0),
-])
-def test_error_status_and_retry_after_are_decided_before_the_body(status, reason, header, retry_after):
+@pytest.mark.parametrize('status', [403, 429, 500, 502, 503, 504])
+def test_error_status_is_reported_as_http_failure_before_the_body(status):
+    # The status line alone decides the outcome: a slow or malformed error body must not hide
+    # an ordinary HTTP failure, and 429/502-504 get no special wait or Retry-After handling.
     body = UnreadableBody()
-    client = client_returning(response_with(status, body, {'Retry-After': header} if header else {}))
+    client = client_returning(response_with(status, body, {'Retry-After': '120'}))
     client.timeout = 5
     with pytest.raises(RemoteError) as error:
         client.request('GET', 'https://ehall.seu.edu.cn/gsapp/sys/yddjzxxtjappseu/*default/index.do')
-    assert str(error.value) == reason
-    assert error.value.retry_after == retry_after
+    assert str(error.value) == 'http_failure'
     assert error.value.http_status == status
+    assert not hasattr(error.value, 'retry_after')
     assert not body.read
 
 
-@pytest.mark.parametrize('status', [301, 403, 500])
-def test_non_200_body_is_never_consumed(status):
+def test_redirect_response_is_returned_without_reading_its_body():
     body = UnreadableBody()
-    client = client_returning(response_with(status, body))
+    client = client_returning(response_with(301, body))
     result = client.request('GET', 'https://ehall.seu.edu.cn/gsapp/sys/yddjzxxtjappseu/*default/index.do')
-    assert result.status_code == status
+    assert result.status_code == 301
     assert not body.read
 
 
@@ -654,6 +665,133 @@ def stub_client(payload):
     return Client(session, {}, input, lambda _: None), session
 
 
+@pytest.mark.parametrize('endpoint', [
+    'queryActivityList.do', 'queryMyActivityList.do', 'vcode.do', 'addReservation.do'])
+def test_business_diagnostics_keep_the_complete_native_response(endpoint):
+    from io import BytesIO
+    from PIL import Image
+    image = BytesIO()
+    Image.new('RGB', (2, 2)).save(image, format='PNG')
+    encoded = 'data:image/png;base64,' + base64.b64encode(image.getvalue()).decode()
+    datas = {
+        'queryActivityList.do': {'hdlbList': [{'WID': 'one'}], 'hdrsList': [{'HD_WID': 'one', 'YYRS': 2}],
+                                'xsxxList': [], 'newList': [False, None, {'newField': 'original'}]},
+        'queryMyActivityList.do': {'wdhdList': [{'HD_WID': 'one'}], 'newField': [1, None]},
+        'vcode.do': {'image': encoded, 'newField': [True, 0]},
+        'addReservation.do': {'newField': [0, False, None]},
+    }
+    payload = {'code': 0, 'msg': 'school message', 'datas': datas[endpoint],
+               'debugException': 'original exception detail', 'extra': {'unknown': [True, None, 3]}}
+    client, _ = stub_client(payload)
+    records = []
+    client.diagnostic = lambda event, **fields: records.append(dict(event=event, **fields))
+    calls = {'queryActivityList.do': client.activities, 'queryMyActivityList.do': client.mine,
+             'vcode.do': client.captcha, 'addReservation.do': lambda: client.submit('one', '1234')}
+    calls[endpoint]()
+    captured = next(row for row in records if row['event'] == 'school_response')
+    assert captured['endpoint'] == endpoint and captured['http_status'] == 200
+    assert captured['body_complete'] and captured['response'] == payload
+
+
+@pytest.mark.parametrize('status', [401, 403])
+def test_business_authentication_status_expires_the_session(status):
+    payload = {'code': -1, 'msg': 'school error', 'datas': {'reason': 'original'}, 'extra': [None, 4]}
+    client, session = stub_client(payload)
+    request = session.request
+
+    def failed_request(*args, **kwargs):
+        response = request(*args, **kwargs)
+        response.status_code = status
+        return response
+
+    session.request = failed_request
+    records = []
+    client.diagnostic = lambda event, **fields: records.append(dict(event=event, **fields))
+    with pytest.raises(AuthenticationExpired) as failure:
+        client.activities()
+    assert str(failure.value) == 'business_authentication_expired'
+    assert failure.value.http_status == status
+    # The complete school answer is still recorded before the session is declared expired, and
+    # no wait/diagnostic event is emitted for it.
+    captured = next(row for row in records if row['event'] == 'school_response')
+    assert captured['http_status'] == status and captured['response'] == payload
+    assert not any(row['event'] == 'school_request_wait' for row in records)
+
+
+@pytest.mark.parametrize('status', [429, 500, 503])
+def test_business_http_failure_is_recorded_and_keeps_the_status(status):
+    payload = {'code': -1, 'msg': 'school error', 'datas': {'reason': 'original'}, 'extra': [None, 4]}
+    client, session = stub_client(payload)
+    request = session.request
+
+    def failed_request(*args, **kwargs):
+        response = request(*args, **kwargs)
+        response.status_code = status
+        response.headers['Retry-After'] = '2'
+        return response
+
+    session.request = failed_request
+    records = []
+    client.diagnostic = lambda event, **fields: records.append(dict(event=event, **fields))
+    with pytest.raises(RemoteError) as failure:
+        client.activities()
+    # 429 is an ordinary failure: no pause, no Retry-After, only the HTTP status is kept.
+    assert str(failure.value) == 'http_failure' and failure.value.http_status == status
+    assert not hasattr(failure.value, 'retry_after')
+    assert not any(row['event'] == 'school_request_wait' for row in records)
+    captured = next(row for row in records if row['event'] == 'school_response')
+    assert captured['http_status'] == status and captured['response'] == payload
+
+
+def test_invalid_json_business_response_is_kept_as_text():
+    client, session = stub_client({})
+    request = session.request
+
+    def invalid_request(*args, **kwargs):
+        response = request(*args, **kwargs)
+        response._content = b'upstream returned invalid JSON'
+        return response
+
+    session.request = invalid_request
+    records = []
+    client.diagnostic = lambda event, **fields: records.append(dict(event=event, **fields))
+    with pytest.raises(RemoteError, match='^invalid_json$'):
+        client.activities()
+    captured = next(row for row in records if row['event'] == 'school_response')
+    assert captured['body_complete'] and captured['response'] == 'upstream returned invalid JSON'
+
+
+@pytest.mark.parametrize('status', [200, 429])
+def test_slow_business_body_marks_incomplete_and_keeps_the_failure(monkeypatch, status):
+    client, session = stub_client({})
+    request = session.request
+
+    def limited_request(*args, **kwargs):
+        response = request(*args, **kwargs)
+        response.status_code = status
+        response.raw = SimpleNamespace(close=lambda: None)
+        response._content_consumed = False
+        return response
+
+    def timeout(*_):
+        raise RemoteError('network_timeout')
+
+    session.request = limited_request
+    monkeypatch.setattr(client, '_read_body', timeout)
+    records = []
+    client.diagnostic = lambda event, **fields: records.append(dict(event=event, **fields))
+    with pytest.raises(RemoteError) as failure:
+        client.activities()
+    if status == 429:
+        assert str(failure.value) == 'http_failure' and failure.value.http_status == 429
+    else:
+        assert str(failure.value) == 'network_timeout' and failure.value.http_status is None
+    captured = [row for row in records if row['event'] == 'school_response']
+    assert len(captured) == 1
+    captured = captured[0]
+    assert captured['response'] is None and captured['body_complete'] is False
+
+
 class CasSession:
     """Fake CAS responses for a direct Client.login() call without an SMS challenge."""
 
@@ -717,15 +855,18 @@ def test_login_with_trusted_device_sends_and_reuses_the_persisted_fingerprint(tm
     assert cas_login_data(other_session)['fingerPrint'] == stored
 
 
-def test_activities_joins_reservation_counts_and_server_clock():
+def test_activities_joins_reservation_counts_and_markers():
     payload = {'code': 0, 'datas': {
         'hdlbList': [{'WID': 'one', 'HDZRS': '30'}, {'WID': 'two', 'HDZRS': 30}, {'WID': 'three'}],
         'hdrsList': [{'HD_WID': 'one', 'YYRS': 30}, {'HD_WID': 'two', 'YYRS': '29'},
                      {'HD_WID': 42, 'YYRS': 1}],
+        'xsxxList': [{'WID': 'one', 'YY_WID': 'booking'}, {'WID': 'two', 'HDZRS': 30},
+                     {'WID': 'outside-list', 'YY_WID': 'other-booking'}],
         'xtdqsj': '2030-01-01 08:00:00'}}
     client, session = stub_client(payload)
     rows = client.activities()
     assert [row.get('YYRS') for row in rows] == [30, '29', None]
+    assert [row.get('YY_WID') for row in rows] == ['booking', None, None]
     assert all('_SERVER_NOW' not in row for row in rows)
     assert rows[0]['HDZRS'] == '30'
     method, url, kwargs = session.calls[0]
@@ -743,6 +884,18 @@ def test_activities_rejects_unusable_payloads(payload, reason):
     with pytest.raises(RemoteError) as error:
         client.activities()
     assert str(error.value) == reason
+
+
+@pytest.mark.parametrize('registrations', [
+    {}, [{'WID': 'one', 'YY_WID': 123}],
+    [{'WID': 'one', 'YY_WID': 'booking'}, {'WID': 'one', 'YY_WID': 'other'}],
+    [{'WID': 'one', 'YY_WID': 'other'}],
+])
+def test_activities_rejects_malformed_or_conflicting_reservation_markers(registrations):
+    client, _ = stub_client({'code': 0, 'datas': {
+        'hdlbList': [{'WID': 'one', 'YY_WID': 'booking'}], 'xsxxList': registrations}})
+    with pytest.raises(RemoteError, match='^business_rows_invalid$'):
+        client.activities()
 
 
 def test_cancel_posts_activity_id_and_returns_raw_business_reply():
@@ -873,6 +1026,7 @@ def test_total_budget_interrupts_slow_response_headers(gateway_server, monkeypat
             client.request('GET', GATEWAY + '/slow-headers')
         elapsed = time.monotonic() - started
     assert str(error.value) == 'network_timeout'
+    assert not error.value.request_not_sent
     assert elapsed < 0.8
 
 
@@ -1133,7 +1287,7 @@ def test_verify_tgt_200_rechecks_the_entry_page(tmp_path):
     assert session.sso_active
 
 
-@pytest.mark.parametrize('verify', [VERIFY_REJECTED, RemoteError('service_unavailable')])
+@pytest.mark.parametrize('verify', [VERIFY_REJECTED, RemoteError('http_failure', http_status=503)])
 def test_verify_tgt_failure_or_error_falls_back_to_password_login(tmp_path, verify):
     save_trust_cookies(tmp_path, school_trust_cookies(), account=TRUST_CREDENTIALS['SEU_USERNAME'])
     client, session = campus_client(tmp_path, verify=verify)
