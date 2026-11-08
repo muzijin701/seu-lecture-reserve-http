@@ -497,8 +497,8 @@ def test_explicit_bad_credentials_stop_without_repeated_login(tmp_path):
     lines = (tmp_path / 'events.log').read_text().splitlines()
     assert sum(line.split(' ', 1)[-1] == 'event=authentication_rejected' for line in lines) == 1
     saved = saved_task(tmp_path)
-    assert 'task_failed' in saved['alerts']
-    assert 'authentication_rejected' not in saved['alerts']
+    assert 'authentication_rejected' in saved['alerts']
+    assert 'task_failed' not in saved['alerts']
     assert len([url for method, url, _ in school.requests
                 if method == 'POST' and url.endswith('casLogin')]) == 1
 
@@ -627,8 +627,10 @@ def test_default_email_contains_only_event_and_mail_failure_does_not_repeat_book
     assert logins == ([(username, 'private-mail-password')] if username else [])
     assert messages[0]['From'] == 'sender@example.org'
     assert messages[0]['To'] == 'receiver@example.org'
-    assert 'task_failed' in messages[0].get_content()
-    assert 'PRIVATE TITLE' not in messages[0].get_content()
+    body = messages[0].get_content()
+    assert '不再自动预约' in body and '需要你操作' in body and '进度：' in body
+    assert 'PRIVATE TITLE' not in body
+    assert '事件：' not in body and '本地状态命令' not in body
     assert 'SECRET' not in capsys.readouterr().out
     assert 'event=notification_failed' in (tmp_path / 'events.log').read_text()
     school.fail_activities = False

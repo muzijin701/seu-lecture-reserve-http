@@ -140,7 +140,7 @@ def test_default_mailer_is_available_for_task_initialization_failure(tmp_path, m
     assert run(Settings(state_dir=tmp_path), background_poller=False, session=School(), environ={
         'SEU_USERNAME': 'test-user', 'SMTP_USERNAME': 'sender@gmail.com', 'SMTP_PASSWORD': 'SECRET'}) == 1
     assert len(messages) == 1
-    assert '任务异常退出' in messages[0]['Subject']
+    assert '程序已停止' in messages[0]['Subject']
     assert 'SECRET' not in messages[0].get_content()
 
 

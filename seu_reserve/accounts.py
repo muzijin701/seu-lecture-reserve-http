@@ -97,7 +97,7 @@ def account_settings(account: Mapping[str, Any], directory: Path) -> Settings:
     options = AccountOptions.model_validate(account['options']).model_dump()
     for key in ('titles', 'categories', 'campuses'):
         options[key] = tuple(options[key])
-    return Settings(state_dir=directory, **options)
+    return Settings(state_dir=directory, alias=str(account.get('name', '')), **options)
 
 
 def public_account(account: Mapping[str, Any]) -> dict[str, Any]:

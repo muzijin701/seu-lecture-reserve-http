@@ -118,6 +118,7 @@ def terminal_prompt(label: str) -> str:
 @dataclass(frozen=True)
 class Settings:
     state_dir: Path = Path('state')
+    alias: str = ''
     titles: tuple[str, ...] = ()
     categories: tuple[str, ...] = DEFAULT_CATEGORIES
     campuses: tuple[str, ...] = ()
@@ -206,8 +207,7 @@ def _row_moment(row: Mapping[str, Any], key: str) -> float:
 
 
 def _row_reserved(row: Mapping[str, Any]) -> bool:
-    marker = row.get('YY_WID')
-    return isinstance(marker, str) and bool(marker)
+    return bool(row.get('YY_WID'))
 
 
 def activity_view(row: Mapping[str, Any], now: float) -> dict[str, Any]:
@@ -278,6 +278,9 @@ def reservation_view(row: Mapping[str, Any]) -> dict[str, Any]:
             status = 'cancelled'
         elif row.get('SFWY') in (1, '1'):
             status = 'violation'
+        elif 'YYZT' not in row and row.get('FBZT') != '1':
+            # A booking record exists but the school did not confirm its publication status.
+            status = 'unknown'
         else:
             status = 'reserved'
     counted = (status == 'reserved' and category in GOAL_CATEGORIES
@@ -348,7 +351,21 @@ def select_candidates(rows: list[dict[str, Any]], settings: Settings, current: P
     conflicts = [interval(row) for row in mine if confirmed_reservation(row)]
     candidates: list[Lecture] = []
     details: list[dict[str, Any]] = []
+    # The frontend keeps one row per WID. If two rows with the same WID disagree, neither is
+    # trusted (the activity is skipped) instead of failing the whole activity list.
     seen: dict[str, dict[str, Any]] = {}
+    conflicting: set[str] = set()
+    for row in rows:
+        try:
+            wid = activity_id(row)
+        except ValueError:
+            continue
+        if wid in seen:
+            if seen[wid] != row:
+                conflicting.add(wid)
+        else:
+            seen[wid] = row
+    unreadable = 0
     categories = tuple(category_name(value) for value in settings.categories)
     for row in rows:
         try:
@@ -356,11 +373,10 @@ def select_candidates(rows: list[dict[str, Any]], settings: Settings, current: P
         except ValueError:
             identity = {}
         else:
-            if wid in seen:
-                if seen[wid] != row:
-                    raise RemoteError('activity_schema_unknown')
+            if wid in conflicting:
                 continue
-            seen[wid] = row
+            if seen.get(wid) is not row:
+                continue
             identity = {'wid': wid}
         category = category_name(row.get('JZXL_DISPLAY', row.get('HDLX_DISPLAY')))
         if test_notice(row):
@@ -382,12 +398,15 @@ def select_candidates(rows: list[dict[str, Any]], settings: Settings, current: P
                                 reason='category_not_allowed', **window, **identity))
             continue
         if not identity:
-            raise RemoteError('activity_schema_unknown')
+            unreadable += 1
+            continue
         try:
             lecture = Lecture.read(row, now=now)
         except ValueError as exc:
             if str(exc) not in ('time_missing', 'time_invalid', 'interval_invalid'):
-                raise RemoteError('activity_schema_unknown') from None
+                # One unreadable row must not invalidate the rest of the activity list.
+                unreadable += 1
+                continue
             window = {key: moment(row[field]).isoformat(timespec='seconds') if row.get(field) is not None else None
                       for key, field in (('reservation_start', 'YYKSSJ'), ('reservation_end', 'YYJSSJ'))}
             details.append(dict(title=row.get('JZMC', row.get('HDMC')),
@@ -415,6 +434,9 @@ def select_candidates(rows: list[dict[str, Any]], settings: Settings, current: P
             reservation_end=lecture.reservation_end.isoformat(timespec='seconds') if lecture.reservation_end else None))
     candidates.sort(key=lambda row: (categories.index(row.category),
                     not row.online, row.start, row.wid))
+    if rows and not details and not candidates and unreadable:
+        # An entirely unreadable list must not look like a successful empty scan.
+        raise RemoteError('activity_schema_unknown')
     return candidates, details
 
 
@@ -573,7 +595,6 @@ def run(settings: Settings, *, session: Any = None,
     preparation_source = 'prefetch'
     authentication_generation = 0
     latest_progress: Progress | None = None
-    progress_at = 0.0
     goal_reported = False
     last_recorded_error: tuple[str, float] | None = None
     task: Task | None = None
@@ -881,18 +902,19 @@ def run(settings: Settings, *, session: Any = None,
             mail_worker = MailWorker(
                 (lambda ev, details, at: smtp(ev, details, at=at)) if smtp is not None
                 else (lambda ev, details, at: sender(ev)), functools.partial(work_updated.set, 'mail'))
-    def send_mail(event: str, *, track: bool = True) -> None:
+    def send_mail(event: str, *, details: str | None = None, track: bool = True) -> None:
         if notify is None:
             return
         start_mail_worker()
         assert mail_worker is not None
-        details = notification_details() if mailer is not None else ''
+        if details is None:
+            details = notification_details(event) if mailer is not None else ''
         if track:
             health(mail_status='sending', last_mail_status='sending', last_mail_error='none',
                    last_mail_at=clock(), last_mail_event=event, last_mail_duration_seconds=None)
         mail_worker.submit(event, details, track=track, at=clock())
 
-    def emit(event: str) -> None:
+    def emit(event: str, *, details: str | None = None) -> None:
         record(event)
         if check_only:
             return
@@ -900,12 +922,13 @@ def run(settings: Settings, *, session: Any = None,
             # Success is not a deduplicated major alert: each confirmed reservation may notify.
             # It is sent from a worker thread; scanning must not wait for SMTP.
             if settings.mail_success and notify is not None:
-                send_mail(event, track=False)
+                send_mail(event, details=details, track=False)
             return
         if event not in MAJOR_MAIL_EVENTS:
             return
-        alert = ('task_failed' if event in ('unexpected_failure', 'authentication_rejected')
-                 else event)
+        # Each alert keeps its own dedupe key: an unexpected exit must never be swallowed by an
+        # earlier task_failed alert, and a rejected account is not a generic task failure.
+        alert = event
         # Record that this process already handled the alert before the persisted dedupe can return
         # early: the authentication-rejected fallback must not write a second event line after a
         # restart that reloaded the alert from task.json.
@@ -949,13 +972,13 @@ def run(settings: Settings, *, session: Any = None,
             clear_alert('reservation_step_failure')
             record('reservation_step_recovered')
 
-    def emit_success(wid: str, source: str) -> None:
+    def emit_success(wid: str, source: str, *, lecture: Lecture | None = None) -> None:
         # The single reservation_confirmed diagnostic for a confirmation lives here; callers
         # must not log the same confirmation again.
         diagnostic('reservation_confirmed', wid=wid, source=source)
         step_recovered()
         clear_alert('reservation_unconfirmed')
-        emit('reservation_succeeded')
+        emit('reservation_succeeded', details=success_mail_details(lecture) if lecture else None)
         # A successful receipt is a "my activities" refresh event (no polling loop waits on it).
         trigger_history_refresh()
 
@@ -971,23 +994,47 @@ def run(settings: Settings, *, session: Any = None,
         emit('goal_completed')
         log_run('notice', '参考目标已达成（仅提示，不影响继续预约）')
 
-    def notification_details() -> str:
-        counts = '已预约：未知\n参考目标：未知\n必需类别缺口：未知'
-        if latest_progress is not None:
-            missing = '、'.join(label for category, label in zip(REQUIRED_CATEGORIES, ('心理健康', '法律', '艺术'))
-                               if category in latest_progress.missing) or '无'
-            counts = (f'已预约：{latest_progress.total} / 8（参考目标）\n'
-                      f'参考达标：{"是" if latest_progress.complete else "否"}\n必需类别缺口：{missing}')
-        progress_time = datetime.fromtimestamp(progress_at, SHANGHAI).isoformat(timespec='seconds') if progress_at else '尚未取得'
-        query_time = (datetime.fromtimestamp(snapshot['last_query_at'], SHANGHAI).isoformat(timespec='seconds')
-                      if snapshot['last_query_at'] else '尚无成功查询')
-        issue = snapshot['last_error'] if snapshot['failure_count'] else '无'
-        next_check = (datetime.fromtimestamp(snapshot['next_check_at'], SHANGHAI).isoformat(timespec='seconds')
-                      if snapshot['next_check_at'] else '尚未安排或任务已停止')
-        return (f'{counts}\n进度记录时间：{progress_time}\n最近成功查询：{query_time}\n'
-                   f'连续失败：{snapshot["failure_count"]} 次\n待处理问题：{issue}\n'
-                   f'最近业务错误：{snapshot["last_error"]}\n下次检查计划：{next_check}\n'
-                   '进度为最近一次事件刷新得到的已预约记录；未知或较旧时请检查本地运行状态。')
+    def account_label() -> str:
+        alias = settings.alias.strip()
+        if alias:
+            return alias
+        username = getattr(task, 'username', '') if task is not None else ''
+        if isinstance(username, str) and username:
+            return username[-4:] if len(username) >= 4 else username
+        return '该账号'
+
+    def progress_text() -> str:
+        if latest_progress is None:
+            return '进度：下一次查询后更新'
+        missing = '、'.join(label for category, label in zip(REQUIRED_CATEGORIES, ('心理健康', '法律', '艺术'))
+                           if category in latest_progress.missing) or '无'
+        return (f'进度：已预约 {latest_progress.total} 场（参考目标 8 场），'
+                f'类别缺口：{missing}')
+
+    def success_mail_details(lecture: Lecture) -> str:
+        category = lecture.category or '讲座'
+        return '\n'.join([
+            f'本次：{category}，{lecture.start.strftime("%m月%d日 %H:%M")}',
+            progress_text(),
+            '程序继续运行，有新场次会再通知。',
+            f'账号：{account_label()}',
+        ])
+
+    def notification_details(event: str) -> str:
+        lines: list[str] = []
+        action = {
+            'authentication_required': '需要你操作：打开管理台，选中该账号，按弹框完成短信认证。',
+            'authentication_rejected': '需要你操作：核对账号、密码和账号状态后重新启动；已成功的预约不受影响。',
+            'query_failure': '一般无需操作；长时间不恢复请检查服务器网络。',
+            'reservation_step_failure': '一般无需操作；请检查网络和学校接口，程序会自动继续。',
+            'task_failed': '需要你操作：查看管理台运行记录后重新启动；已成功的预约仍有效。',
+            'unexpected_failure': '需要你操作：查看管理台运行记录后重新启动；已成功的预约仍有效。',
+        }.get(event)
+        if action:
+            lines.append(action)
+        lines.append(progress_text())
+        lines.append(f'账号：{account_label()}')
+        return '\n'.join(lines)
 
     def pause(seconds: float, wake: Callable[[float], bool] | None = None) -> None:
         deadline = timer() + max(0, seconds)
@@ -1730,7 +1777,7 @@ def run(settings: Settings, *, session: Any = None,
                     raise ValueError('attendance_record_conflict')
                 current = progress(progress_rows(history, task.data.get('confirmed_reservations'), clock()),
                                    clock())
-                latest_progress, progress_at = current, mine_at
+                latest_progress = current
                 snapshot['progress'] = dict(reserved=dict(current.reserved), total=current.total,
                                             missing=sorted(current.missing), complete=current.complete,
                                             at=mine_at)
@@ -1897,7 +1944,7 @@ def run(settings: Settings, *, session: Any = None,
                                                     if client.last_connect_seconds is not None else None),
                                    http_status=200, duration_seconds=max(0, clock() - submission_started))
                         if success:
-                            emit_success(lecture.wid, 'submission_reply')
+                            emit_success(lecture.wid, 'submission_reply', lecture=lecture)
                             if latest_progress is not None and latest_progress.complete:
                                 report_goal_once()
                             known_targets.pop(lecture.wid, None)
@@ -2007,7 +2054,7 @@ def run(settings: Settings, *, session: Any = None,
             # when this process has not announced it yet (for example the credentials-missing
             # path), so one rejection does not write a duplicate event line. A persisted alert
             # still dedupes the mail: emit records the event but returns before notifying.
-            if 'task_failed' not in announced_here:
+            if 'authentication_rejected' not in announced_here:
                 emit('authentication_rejected')
             log_run('auth', '认证被拒绝', outcome='failed')
         else:

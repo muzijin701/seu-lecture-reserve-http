@@ -40,7 +40,7 @@ Sign in → add a university account → choose categories, online/offline setti
 - Closing the browser or signing out leaves the task running. Use Stop to end it. Stopping or deleting a local account does not cancel university reservations.
 - The reference goal is eight valid reservations, including mental health, law and art. Attendance is not required for this count; salons do not count. **Booking continues after the goal is reached.** The university decides official credit.
 - A submission succeeds only when its receipt contains both `code=0` and `datas=1`, accepting their string equivalents. Rejections and uncertain replies are recorded; the next round continues.
-- Scheduling uses the task host's clock. Preparation starts at T−8 seconds. See the [query strategy](docs/thread-query-strategy.md) for HEAD prewarming, three-attempt budgets and authentication recovery.
+- Scheduling uses the task host's clock; the opening gate also reads the university-provided time and started flag, with a host T+100 ms fallback. Preparation starts at T−8 seconds. See the [query strategy](docs/thread-query-strategy.md) for HEAD prewarming, three-attempt budgets and authentication recovery.
 
 The single page has a fixed account sidebar plus five fixed-size areas: configuration, run log, activities, my activities and interface responses. Account cards scroll inside the sidebar and the selected account is highlighted; each main area scrolls internally, while the page itself also scrolls to fit the larger areas. The two activity views are read-only. The response area keeps an expanded response open while the page refreshes every two seconds and shows the latest complete business response from each of four endpoints, with credentials and session tickets redacted.
 
@@ -55,6 +55,6 @@ Stop and back up before upgrading an older state format. The [version 3 upgrade 
 
 ## Live results and development
 
-The latest complete opening run was [November 5](docs/acceptance/2026-11-05-live-opening.md): the server instance succeeded and the local instance did not. Later checks exercised the real university server outside peak openings and covered regression paths. **The current strategy still awaits live-opening acceptance.** See [validation status](docs/acceptance/2026-11-05-prep-history-goal.md).
+The latest complete opening run was [November 8](docs/acceptance/2026-11-08-live-opening.md): both accounts succeeded, with the `SFKSYY` transition and 2 Mbps bandwidth measured. Later that evening the opening gate, reservation judgment and email content were revised; **those changes still await a live-opening acceptance run**. See [validation status](docs/acceptance/2026-11-05-prep-history-goal.md).
 
 See [development checks](docs/usage.md#开发检查与真实学校测试), the [glossary](GLOSSARY.md) and the [documentation index](docs/README.md) for design decisions and historical runs. Retired designs remain in Git history. Detailed guides are maintained in Chinese.

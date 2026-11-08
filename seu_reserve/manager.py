@@ -429,24 +429,30 @@ class Manager:
                 except ValueError:
                     # Deleted before the alert started: never recreate its directory or send.
                     return
+                event = ('authentication_rejected'
+                         if current.get('error') == 'authentication_rejected' else 'task_failed')
                 mailer = Mailer(account_environ(current, self.shared))
                 task = Task(self.accounts.state_dir(identifier), current['username'])
                 try:
                     alerts = task.data.setdefault('alerts', {})
-                    if 'task_failed' in alerts:
+                    if event in alerts:
                         return
-                    alerts['task_failed'] = time.time()
+                    alerts[event] = time.time()
                     health = task.data.setdefault('health', {})
                     health.update(mail_status='sending', last_mail_status='sending', last_mail_at=time.time(),
-                                  last_mail_error='none', last_mail_event='task_failed', last_mail_duration_seconds=None)
+                                  last_mail_error='none', last_mail_event=event, last_mail_duration_seconds=None)
                     task.save()
                 finally:
                     task.close()
                 started = self.clock()
             if mailer is None:  # unreachable: the gate above either returned or set mailer
                 return
+            details = ('需要你操作：核对账号、密码和账号状态后重新启动；已成功的预约不受影响。'
+                       if event == 'authentication_rejected'
+                       else '需要你操作：查看管理台运行记录后重新启动；已成功的预约仍有效。')
+            details += '\n账号：' + (current.get('name') or current['username'][-4:])
             try:
-                mailer('task_failed')
+                mailer(event, details)
                 outcome, error = 'accepted', 'none'
             except Exception as exc:
                 outcome, error = 'failed', mail_failure_reason(exc)

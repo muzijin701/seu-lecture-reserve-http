@@ -23,6 +23,7 @@ from urllib3.exceptions import ProtocolError
 from seu_reserve import client as client_module
 from seu_reserve.client import (AuthenticationExpired, Client, DEADLINE_POOLS, ENTRY, GATEWAY,
                                 GatewayIPAdapter, RemoteError, install_deadline_pools)
+from seu_reserve.model import SCHOOL_NOW, moment
 from seu_reserve.state import (FINGERPRINT_FILE, TRUST_COOKIES_FILE, load_trust_cookies,
                                save_trust_cookies)
 
@@ -886,16 +887,24 @@ def test_activities_rejects_unusable_payloads(payload, reason):
     assert str(error.value) == reason
 
 
-@pytest.mark.parametrize('registrations', [
-    {}, [{'WID': 'one', 'YY_WID': 123}],
-    [{'WID': 'one', 'YY_WID': 'booking'}, {'WID': 'one', 'YY_WID': 'other'}],
-    [{'WID': 'one', 'YY_WID': 'other'}],
+@pytest.mark.parametrize('registrations, expected_marker', [
+    ({}, 'booking'),
+    ([{'WID': 'one', 'YY_WID': 123}], 'booking'),
+    ([{'WID': 'one', 'YY_WID': 'booking'}, {'WID': 'one', 'YY_WID': 'other'}], 'booking'),
+    ([{'WID': 'one', 'YY_WID': 'other'}], 'other'),
 ])
-def test_activities_rejects_malformed_or_conflicting_reservation_markers(registrations):
+def test_activities_degrades_malformed_or_conflicting_reservation_markers(registrations, expected_marker):
     client, _ = stub_client({'code': 0, 'datas': {
         'hdlbList': [{'WID': 'one', 'YY_WID': 'booking'}], 'xsxxList': registrations}})
-    with pytest.raises(RemoteError, match='^business_rows_invalid$'):
-        client.activities()
+    rows = client.activities()
+    assert rows[0]['YY_WID'] == expected_marker
+
+
+def test_activities_carries_the_school_clock_for_the_opening_gate():
+    client, _ = stub_client({'code': 0, 'datas': {
+        'hdlbList': [{'WID': 'one'}], 'xtdqsj': '2029-12-31 19:00:00'}})
+    rows = client.activities()
+    assert rows[0][SCHOOL_NOW] == moment('2029-12-31 19:00:00').timestamp()
 
 
 def test_cancel_posts_activity_id_and_returns_raw_business_reply():

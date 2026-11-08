@@ -84,9 +84,9 @@ def test_native_reservation_window_boundaries(tmp_path, now, available):
 
 
 @pytest.mark.parametrize('changes', [
-    {'FBZT': 'unknown'}, {'FBZT': None}, {'JZMC': None}, {'JZMC': '测试讲座'},
+    {'JZMC': None}, {'JZMC': '测试讲座'},
     {'JZXL_DISPLAY': None}, {'JZDD': None}, {'YYKSSJ': None},
-    {'YYJSSJ': 'invalid'}, {'YYJSSJ': '2029-12-31 18:00:00'}, {'WID': ''}, {'YY_WID': 42},
+    {'YYJSSJ': 'invalid'}, {'YYJSSJ': '2029-12-31 18:00:00'}, {'WID': ''},
 ])
 def test_unknown_native_schema_alerts_even_before_opening(tmp_path, changes):
     school = School()
@@ -131,6 +131,37 @@ def test_native_fields_obey_existing_campus_and_goal_filters(tmp_path, changes, 
     settings = Settings(state_dir=tmp_path, campuses=('无锡校区',))
     assert execute(school, tmp_path, settings=settings, clock=lambda: OPEN) == 130
     assert school.submitted == (['native'] if allowed else [])
+
+
+@pytest.mark.parametrize('fbzt', ['unknown', None])
+def test_unknown_publication_status_is_tolerated_like_the_frontend(tmp_path, fbzt):
+    school = ActivitySchool()
+    school.activities = [activity(FBZT=fbzt)]
+    assert execute(school, tmp_path, clock=lambda: OPEN) == 130
+    assert school.submitted == ['native']
+
+
+def test_existing_reservation_marker_tolerates_non_string_values(tmp_path):
+    school = ActivitySchool()
+    school.activities = [activity(YY_WID=42)]
+    assert execute(school, tmp_path, clock=lambda: OPEN) == 130
+    assert school.submitted == []
+
+
+def test_school_time_can_open_before_host_t_plus_100ms(tmp_path):
+    school = ActivitySchool()
+    school.activities = [activity(SFKSYY=0)]
+    school.server_now = '2029-12-31 19:00:00'
+    assert execute(school, tmp_path, clock=lambda: OPEN - 0.5) == 130
+    assert school.submitted == ['native']
+
+
+def test_school_time_before_open_still_waits_without_other_signals(tmp_path):
+    school = ActivitySchool()
+    school.activities = [activity(SFKSYY=0)]
+    school.server_now = '2029-12-31 18:59:59'
+    assert execute(school, tmp_path, clock=lambda: OPEN) == 130
+    assert school.submitted == []
 
 
 def test_native_activity_still_obeys_existing_reservation_conflicts(tmp_path):

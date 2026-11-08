@@ -15,12 +15,19 @@ def test_non_ascii_ocr_is_retried_without_submitting(tmp_path):
     assert 'cooldowns' not in saved and not saved.get('retry_at')
 
 
-def test_conflicting_duplicate_candidates_pause_before_any_submission(tmp_path):
+def test_conflicting_duplicate_candidates_skip_only_that_activity(tmp_path):
     school = School()
     school.activities = [lecture(), lecture(HDMC='different title')]
     assert execute(school, tmp_path) == 130
     assert not school.submitted
-    assert json.loads((tmp_path / 'task.json').read_text())['health']['last_error'] == 'activity_schema_unknown'
+    assert 'activity_schema_unknown' not in (tmp_path / 'events.log').read_text()
+
+
+def test_identical_duplicate_candidates_submit_once(tmp_path):
+    school = School()
+    school.activities = [lecture(), lecture()]
+    assert execute(school, tmp_path) == 130
+    assert school.submitted == ['one']
 
 
 @pytest.mark.parametrize('changes', [
@@ -32,4 +39,4 @@ def test_filtered_duplicate_cannot_hide_contradictory_record(tmp_path, changes):
     school.activities = [activity(), activity(**changes)]
     assert execute(school, tmp_path, clock=lambda: OPEN) == 130
     assert not school.submitted
-    assert json.loads((tmp_path / 'task.json').read_text())['health']['last_error'] == 'activity_schema_unknown'
+    assert 'activity_schema_unknown' not in (tmp_path / 'events.log').read_text()

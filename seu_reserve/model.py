@@ -13,6 +13,9 @@ SERIES_CATEGORIES = ('人文与科学素养系列讲座_心理健康', '人文�
 REQUIRED_CATEGORIES = SERIES_CATEGORIES[:3]
 COFFEE_CATEGORY = '“SEU咖啡间”系列沙龙活动'
 GOAL_CATEGORIES = SERIES_CATEGORIES
+# Internal row annotation carrying the school's own current time (datas.xtdqsj) parsed from
+# the same activity-list response. It never comes from the school row itself.
+SCHOOL_NOW = 'SCHOOL_NOW'
 
 
 def category_name(value: Any) -> Any:
@@ -66,9 +69,11 @@ def progress(rows: list[dict[str, Any]], now: float) -> Progress:
                 raise ValueError('attendance_record_conflict')
             continue
         seen[wid] = row
-        if 'FBZT' in row and row['FBZT'] not in ('1', '-1'):
-            raise ValueError('publication_status_unknown')
         if not confirmed_reservation(row):
+            continue
+        if 'YYZT' not in row and row.get('FBZT') != '1':
+            # A booking record whose publication status the school did not confirm still protects
+            # dedup and conflict checks, but it is not counted toward the reference target.
             continue
         if test_notice(row):
             continue
@@ -140,12 +145,11 @@ def headcount(value: Any) -> int | None:
 
 
 def reserved(row: dict[str, Any]) -> bool:
-    # The school UI identifies my reservations by HD_WID and publication status.
+    # The school UI identifies my reservations by the presence of HD_WID; only FBZT '-1'
+    # cancels the record. Unknown or missing FBZT is treated conservatively as reserved so a
+    # schema change cannot silently drop an existing booking from conflict checks.
     if 'YYZT' not in row and isinstance(row.get('HD_WID'), str) and row['HD_WID']:
-        if row.get('FBZT') == '1':
-            return True
-        if row.get('FBZT') == '-1':
-            return False
+        return row.get('FBZT') != '-1'
     status = row.get('YYZT')
     if status in ('已预约', '预约成功', '取消预约'):
         return True
@@ -220,24 +224,30 @@ class Lecture:
             raise ValueError('location_missing')
         opens = closes = None
         if native:
-            if not title.startswith(('【线上】', '【线下】')) or row.get('FBZT') not in ('1', '-1'):
+            if not title.startswith(('【线上】', '【线下】')):
                 raise ValueError('lecture_schema_unknown')
             online = title.startswith('【线上】')
             try:
                 opens, closes = moment(row.get('YYKSSJ')), moment(row.get('YYJSSJ'))
             except ValueError:
                 raise ValueError('lecture_schema_unknown') from None
-            if closes <= opens or row.get('YY_WID') is not None and not isinstance(row['YY_WID'], str):
+            if closes <= opens:
                 raise ValueError('lecture_schema_unknown')
             opens_at = opens.timestamp()
             school_started = row.get('SFKSYY') in (1, '1')
-            if row['FBZT'] != '1':
+            school_now = row.get(SCHOOL_NOW)
+            school_opened = (isinstance(school_now, (int, float))
+                             and float(school_now) >= opens_at)
+            opened = school_started or school_opened or now >= opens_at + 0.100
+            # Match the school frontend: only FBZT '-1' means cancelled; the listed booking
+            # marker decides reserved; unknown publication values stay usable.
+            if row.get('FBZT') == '-1':
                 availability = 'not_reservable'
             elif row.get('YY_WID'):
                 availability = 'already_reserved'
             elif now > closes.timestamp():
                 availability = 'reservation_ended'
-            elif not school_started and now < opens_at + 0.100:
+            elif not opened:
                 availability = 'reservation_not_started'
             elif taken is not None and capacity is not None and taken >= capacity:
                 availability = 'capacity_full'

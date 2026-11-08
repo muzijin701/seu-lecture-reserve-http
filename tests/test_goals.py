@@ -8,7 +8,7 @@ from seu_reserve.app import Settings
 from seu_reserve.model import (COFFEE_CATEGORY, GOAL_CATEGORIES, SERIES_CATEGORIES,
                                category_name, moment, progress, test_notice as is_test_notice)
 from seu_reserve.poller import Snapshot
-from test_app import FakePoller, School, execute, interrupted, lecture
+from test_app import FakePoller, School, execute, interrupted, lecture, native_activity
 
 
 PSYCHOLOGY, LAW, ART, OTHER = SERIES_CATEGORIES
@@ -124,9 +124,13 @@ def test_conflicting_duplicate_activity_is_rejected(changes):
         progress([row, {**row, **changes}], 0)
 
 
-def test_unknown_publication_status_is_rejected():
-    with pytest.raises(ValueError, match='publication_status_unknown'):
-        progress([lecture('bad', YYZT='已预约', FBZT='unknown')], 0)
+def test_unknown_publication_status_is_treated_as_reserved():
+    # The school frontend treats any "my activity" row with HD_WID as a booking and only
+    # FBZT '-1' as cancelled; an unknown value must not crash progress or drop the record.
+    assert progress([lecture('bad', YYZT='已预约', FBZT='unknown')], 0).total == 1
+    # A native row with an unconfirmed publication status protects dedup/conflict checks but is
+    # not counted toward the reference target.
+    assert progress([native_activity(HD_WID='native-booking', FBZT='unknown')], 0).total == 0
 
 
 def test_unknown_reservation_status_is_rejected():
@@ -178,7 +182,7 @@ def test_unreadable_category_reservation_is_excluded_but_not_blocking(tmp_path):
 
 
 @pytest.mark.parametrize('changes', [
-    {'FBZT': 'unknown'}, {'KSSJ': 'invalid'}, {'YYZT': 'unknown'},
+    {'KSSJ': 'invalid'}, {'YYZT': 'unknown'},
 ])
 def test_structural_history_errors_still_block_new_submissions(tmp_path, changes):
     row = lecture('uncertain', YYZT='已预约')
@@ -189,6 +193,17 @@ def test_structural_history_errors_still_block_new_submissions(tmp_path, changes
                                  KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00')]
     assert execute(school, tmp_path) == 130
     assert not school.submitted
+
+
+def test_unknown_publication_status_does_not_block_new_submissions(tmp_path):
+    row = lecture('uncertain', YYZT='已预约')
+    row.update(FBZT='unknown')
+    school = School()
+    school.mine = [row]
+    school.activities = [lecture('next-law', HDLX_DISPLAY=LAW,
+                                 KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00')]
+    assert execute(school, tmp_path) == 130
+    assert school.submitted == ['next-law']
 
 
 def test_conflicting_duplicate_history_blocks_new_submissions(tmp_path):
@@ -292,7 +307,7 @@ def test_real_school_reservation_fields_are_counted_and_duplicates_are_not():
 
 def test_read_only_check_rejects_structural_history_errors_without_creating_state(tmp_path):
     school = School()
-    school.mine = [lecture('uncertain', YYZT='已预约', FBZT='unknown')]
+    school.mine = [lecture('uncertain', YYZT='unknown')]
     directory = tmp_path / 'unused'
     assert execute(school, directory, check_only=True) == 1
     assert not directory.exists() and not school.submitted

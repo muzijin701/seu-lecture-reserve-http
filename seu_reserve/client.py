@@ -32,6 +32,7 @@ from urllib3.exceptions import (ConnectTimeoutError, NameResolutionError, NewCon
                                 ReadTimeoutError)
 from urllib3.util.connection import create_connection as _urllib3_create_connection
 
+from .model import SCHOOL_NOW, moment
 from .state import (load_or_create_device_fingerprint, load_trust_cookies,
                     save_trust_cookies)
 
@@ -1248,6 +1249,9 @@ class Client:
     def activities(self) -> list[dict[str, Any]]:
         payload = self.business('queryActivityList.do', data={})
         datas, rows = self.dataset(payload, 'hdlbList')
+        # The school UI compares YYKSSJ with its own datas.xtdqsj; carry that clock into each
+        # row so the opening gate can use it without trusting the host clock alone.
+        school_now = self._school_time(datas.get('xtdqsj'))
         # The school UI joins these per-activity reservation counts into the activity list.
         counts: dict[str, Any] = {}
         hdrs = datas.get('hdrsList')
@@ -1255,36 +1259,61 @@ class Client:
             for item in hdrs:
                 if isinstance(item, dict) and isinstance(item.get('HD_WID'), str):
                     counts[item['HD_WID']] = item.get('YYRS')
+        # The school UI tolerates odd xsxxList entries: they only add the "my reservation" marker.
+        # One malformed marker must not reject the whole activity list.
         reservations: dict[str, str | None] = {}
         registrations = datas.get('xsxxList', [])
         if not isinstance(registrations, list):
-            raise RemoteError('business_rows_invalid')
+            self._diagnose('school_response_degraded', endpoint='queryActivityList.do',
+                           field='xsxxList', reason='not_list')
+            registrations = []
         for item in registrations:
             if not isinstance(item, dict):
-                raise RemoteError('business_rows_invalid')
+                self._diagnose('school_response_degraded', endpoint='queryActivityList.do',
+                               field='xsxxList', reason='row_not_object')
+                continue
             wid, marker = item.get('WID'), item.get('YY_WID')
-            if not isinstance(wid, str) or not wid or (marker is not None and not isinstance(marker, str)):
-                raise RemoteError('business_rows_invalid')
+            if not isinstance(wid, str) or not wid:
+                self._diagnose('school_response_degraded', endpoint='queryActivityList.do',
+                               field='xsxxList', reason='wid_invalid')
+                continue
+            if marker is not None and marker != '' and not isinstance(marker, str):
+                self._diagnose('school_response_degraded', endpoint='queryActivityList.do',
+                               field='xsxxList', reason='marker_invalid')
+                continue
             marker = marker or None
             if wid in reservations and reservations[wid] != marker:
-                raise RemoteError('business_rows_invalid')
-            reservations[wid] = marker
+                # Conflicting duplicate markers cannot prove a reservation; keep it unknown.
+                self._diagnose('school_response_degraded', endpoint='queryActivityList.do',
+                               field='xsxxList', reason='marker_conflict')
+                reservations[wid] = None
+            else:
+                reservations[wid] = marker
         merged: list[dict[str, Any]] = []
         for row in rows:
             activity = dict(row)
             wid = activity.get('WID')
             marker = reservations.get(wid) if isinstance(wid, str) else None
             if marker is not None:
-                if activity.get('YY_WID') not in (None, '', marker):
-                    raise RemoteError('business_rows_invalid')
                 activity['YY_WID'] = marker
             for key in ('HD_WID', 'WID'):
                 identifier = activity.get(key)
                 if isinstance(identifier, str) and identifier in counts:
                     activity['YYRS'] = counts[identifier]
                     break
+            if school_now is not None:
+                activity[SCHOOL_NOW] = school_now
             merged.append(activity)
         return merged
+
+    @staticmethod
+    def _school_time(value: Any) -> float | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            return moment(value).timestamp()
+        except ValueError:
+            return None
 
     def mine(self) -> list[dict[str, Any]]:
         return self.rows('queryMyActivityList.do', 'wdhdList', {'param': '{}'})

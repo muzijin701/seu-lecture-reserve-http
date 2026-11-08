@@ -74,10 +74,18 @@ def test_excluded_category_missing_fields_does_not_block_target_or_status(
 def test_missing_invalid_or_target_category_still_requires_valid_lecture(
         tmp_path, capsys, category, check_only):
     school = ActivitySchool()
-    school.activities = [{'JZXL_DISPLAY': category, 'HDLX_DISPLAY': '通知公告'}, activity()]
+    school.activities = [{'JZXL_DISPLAY': category, 'HDLX_DISPLAY': '通知公告'}]
     assert execute(school, tmp_path, clock=lambda: OPEN, check_only=check_only) == (1 if check_only else 130)
     assert not school.submitted
     assert 'activity_schema_unknown' in capsys.readouterr().out
+
+
+def test_unreadable_activity_row_is_skipped_when_other_rows_are_usable(tmp_path, capsys):
+    school = ActivitySchool()
+    school.activities = [{'JZXL_DISPLAY': '通知公告', 'HDLX_DISPLAY': '通知公告'}, activity()]
+    assert execute(school, tmp_path, clock=lambda: OPEN) == 130
+    assert school.submitted == ['native']
+    assert 'activity_schema_unknown' not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('changes, filters, now, reason', [
@@ -136,7 +144,7 @@ def test_selection_and_mail_evidence_survive_restart_and_unknown_fields_are_not_
     saved = json.loads((tmp_path / 'task.json').read_text())
     saved['selection']['activities'][0]['extra'] = 'PRIVATE EXTRA'
     saved['health'].update(last_mail_at=900, mail_status='accepted', last_mail_status='accepted',
-                           last_mail_event='daily_report', last_mail_duration_seconds=1.25)
+                           last_mail_event='query_failure', last_mail_duration_seconds=1.25)
     path = tmp_path / 'task.json'
     path.write_text(json.dumps(saved))
     school.mine = attended(5) + [lecture(f'planned-{i}', YYZT='已预约', HDLX_DISPLAY=SERIES_CATEGORIES[3],

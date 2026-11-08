@@ -87,7 +87,7 @@ def test_query_failure_mails_once_after_five_minutes_and_recovery_does_not(tmp_p
     assert mailed_run(school, tmp_path, clock=lambda: state['now'], sleep=wait) == 130
     assert waits and 4 <= waits[0] <= 6
     assert smtp.send_message.call_count == 1
-    assert '持续查询失败' in smtp.send_message.call_args.args[0]['Subject']
+    assert '查询连续失败' in smtp.send_message.call_args.args[0]['Subject']
     saved = json.loads((tmp_path / 'task.json').read_text())
     assert saved['query_failure_since'] == 1000 and 'query_failure' in saved['alerts']
     clear_retry(tmp_path)
@@ -186,7 +186,7 @@ def test_mail_history_survives_disabled_restart_and_old_unknown_duration(tmp_pat
     path = tmp_path / 'task.json'
     saved = json.loads(path.read_text())
     saved['health'].update(last_mail_at=900, mail_status='failed', last_mail_status='failed',
-                           last_mail_error='tls_failed', last_mail_event='daily_report',
+                           last_mail_error='tls_failed', last_mail_event='query_failure',
                            last_mail_duration_seconds=1.25)
     path.write_text(json.dumps(saved))
     assert execute(School(), tmp_path, notify=None) == 130
@@ -194,7 +194,7 @@ def test_mail_history_survives_disabled_restart_and_old_unknown_duration(tmp_pat
     show_status(tmp_path)
     output = capsys.readouterr().out
     assert 'mail_status=disabled' in output and 'last_mail_status=failed' in output
-    assert 'last_mail_error=tls_failed' in output and 'last_mail_event=daily_report' in output
+    assert 'last_mail_error=tls_failed' in output and 'last_mail_event=query_failure' in output
     assert 'last_mail_duration_seconds=1.25' in output
     saved = json.loads(path.read_text())
     for key in ('last_mail_error', 'last_mail_event', 'last_mail_duration_seconds', 'last_mail_status'):
@@ -247,7 +247,7 @@ def test_alert_mail_uses_current_confirmed_progress_without_details(tmp_path, sm
     assert mailed_run(school, tmp_path, clock=lambda: state['now'], sleep=wait) == 130
     assert smtp.send_message.call_count == 1
     body = smtp.send_message.call_args.args[0].get_content()
-    assert '已预约：3 / 8（参考目标）' in body and '参考达标：否' in body
+    assert '进度：已预约 3 场（参考目标 8 场）' in body and '类别缺口：' in body
     assert 'PRIVATE' not in body
     assert 'PRIVATE' not in (tmp_path / 'events.log').read_text()
 

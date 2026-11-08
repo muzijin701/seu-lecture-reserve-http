@@ -24,7 +24,7 @@ const availabilityLabels = {
   invalid_activity_time: '活动时间无法读取',
 };
 
-const reservationLabels = { reserved: '已预约', cancelled: '已取消', violation: '违约', unknown: '未知' };
+const reservationLabels = { reserved: '已预约', cancelled: '已取消', violation: '违约', unknown: '状态待确认' };
 
 const runKindLabels = { task: '任务', auth: '认证', submission: '提交', request_error: '请求错误', notice: '提示' };
 const runKindClasses = { task: 'task', auth: 'auth', submission: 'submission', request_error: 'error', notice: 'notice' };
@@ -622,7 +622,7 @@ function capacityText(row) {
     if (remaining !== null) parts.push(`剩余 ${Math.max(0, remaining)}`);
     return parts.join(' · ');
   }
-  return '名额未知';
+  return '开放后公布';
 }
 
 function metaRow(label, value) {

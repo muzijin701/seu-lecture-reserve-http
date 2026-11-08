@@ -18,21 +18,14 @@ from .model import SHANGHAI
 
 
 MESSAGES = {
-    'test_notification': ('测试邮件', '邮件配置可用。请确认你能在收件箱中看到这封邮件。'),
-    'reservation_succeeded': ('预约成功', '学校提交回执已确认一场预约成功。程序会继续检查剩余目标。'),
-    'goal_completed': ('参考目标已达成', '有效已预约场次和必需类别已达到参考目标；程序继续运行，仍会尝试新的预约。'),
-    'authentication_required': ('需要人工认证', '登录尚未完成，业务尚未开始或已暂停。请在前台终端按提示处理认证；后台实例退出时会保留任务。'),
-    'authentication_rejected': ('认证被拒绝', '账号、密码或账号状态被学校拒绝，程序已停止自动尝试。请检查配置及账号状态。'),
-    'sms_send_failed': ('短信发送失败', '学校未确认短信已发送，请在前台终端检查并按提示处理。'),
-    'reservation_unconfirmed': ('预约结果待确认', '提交缺少有效业务回执，已暂停其他提交并等待人工处理；请勿删除状态文件或另开实例。'),
-    'query_failure': ('持续查询失败', '连续五分钟未完成有效查询，程序仍在重试。请检查网络和本地运行状态；同一未恢复问题只通知一次。'),
-    'query_recovered': ('查询已恢复', '此前连续失败的查询或处理已恢复，程序会继续核对目标和预约状态。'),
-    'reservation_step_failure': ('预约关键步骤持续失败', '连续五分钟无法完成验证码或提交请求，列表查询可能仍正常。请检查网络、学校接口和本地运行状态；同一未恢复问题只通知一次。'),
-    'reservation_step_recovered': ('预约关键步骤已恢复', '此前连续失败的验证码或提交请求已恢复，程序会继续尝试预约。'),
-    'task_failed': ('任务异常退出', '程序已停止。请查看本地状态和日志，处理问题后用原命令重启。'),
-    'unexpected_failure': ('程序异常退出', '程序遇到未预期错误并停止。请查看本地状态和日志。'),
-    # Legacy subject kept so mail history saved by older versions still validates.
-    'daily_report': ('每日进度汇报', '以下为程序最近取得的进度和运行情况，所有时间均为北京时间。'),
+    'test_notification': ('测试邮件', '能收到这封邮件，说明邮件配置可用。'),
+    'reservation_succeeded': ('预约成功', '学校已确认一场预约成功，记录已保存。'),
+    'authentication_required': ('需要完成登录', '自动预约已暂停，等你在管理台完成短信或验证码认证。'),
+    'authentication_rejected': ('账号被学校拒绝', '学校拒绝登录（账号、密码或账号状态），程序已停止自动尝试。'),
+    'query_failure': ('查询连续失败', '已连续约 5 分钟无法正常查询学校列表，程序仍在自动重试。'),
+    'reservation_step_failure': ('预约步骤连续失败', '已连续约 5 分钟无法完成验证码或提交，程序仍在自动重试。'),
+    'task_failed': ('程序已停止', '程序因错误停止，不再自动预约。'),
+    'unexpected_failure': ('程序异常退出', '程序遇到未预期错误并停止。'),
 }
 
 
@@ -165,13 +158,15 @@ class Mailer:
         message = EmailMessage()
         message['From'] = self.sender
         message['To'] = self.recipient
-        title, explanation = MESSAGES.get(event, ('运行通知', '请查看本地运行状态。'))
-        message['Subject'] = '东南大学讲座预约：' + title
+        title, explanation = MESSAGES.get(event, ('运行通知', '请查看管理台运行状态。'))
+        message['Subject'] = '【东南大学讲座预约·' + title + '】'
         created = (datetime.fromtimestamp(at, SHANGHAI) if at is not None
                    else datetime.now(SHANGHAI))
-        message.set_content(explanation + '\n\n' + (details + '\n\n' if details else '')
-                            + '时间：' + created.isoformat(timespec='seconds')
-                            + '\n事件：' + event + '\n本地状态命令：uv run main.py --status\n')
+        lines = [explanation]
+        if details.strip():
+            lines.append(details.strip())
+        lines.append('时间：' + created.strftime('%Y年%m月%d日 %H:%M（北京时间）'))
+        message.set_content('\n'.join(lines) + '\n')
         with smtplib.SMTP_SSL(self.host, self.port, timeout=20, context=ssl.create_default_context()) as smtp:
             if self.username:
                 smtp.login(self.username, self.password)
