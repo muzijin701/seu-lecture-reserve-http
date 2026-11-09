@@ -161,10 +161,9 @@ def progress_rows(history: list[dict[str, Any]], bookings: Mapping[str, Any] | N
             continue
         rows = [row for row in rows if activity_id(row) != wid]
         rows.append({'HD_WID': wid, 'FBZT': '1', 'JZXL_DISPLAY': category,
-                     'HDMC': entry.get('title', ''), 'JZDD': entry.get('location', ''),
-                     'IS_ONLINE': entry.get('online'),
-                     'KSSJ': start.strftime('%Y-%m-%d %H:%M:%S'),
-                     'JSSJ': end.strftime('%Y-%m-%d %H:%M:%S'),
+                     'JZMC': entry.get('title', ''), 'JZDD': entry.get('location', ''),
+                     'JZSJ': start.strftime('%Y-%m-%d %H:%M:%S'),
+                     'HDJSSJ': end.strftime('%Y-%m-%d %H:%M:%S'),
                      'SFDK': '0', 'SFWY': '0'})
     return rows
 
@@ -178,22 +177,16 @@ def _text_field(row: Mapping[str, Any], *keys: str) -> str:
 
 
 def _row_title(row: Mapping[str, Any]) -> str:
-    return _text_field(row, 'JZMC', 'HDMC')
+    return _text_field(row, 'JZMC')
 
 
 def _row_category(row: Mapping[str, Any]) -> str:
-    value = category_name(row.get('JZXL_DISPLAY', row.get('HDLX_DISPLAY')))
+    value = category_name(row.get('JZXL_DISPLAY'))
     return value[:512] if isinstance(value, str) else ''
 
 
 def _row_online(row: Mapping[str, Any]) -> bool:
-    title = _row_title(row)
-    if title.startswith('【线上】'):
-        return True
-    if title.startswith('【线下】'):
-        return False
-    value = row.get('IS_ONLINE')
-    return value if type(value) is bool else False
+    return _row_title(row).startswith('【线上】')
 
 
 def _row_moment(row: Mapping[str, Any], key: str) -> float:
@@ -278,13 +271,13 @@ def reservation_view(row: Mapping[str, Any]) -> dict[str, Any]:
             status = 'cancelled'
         elif row.get('SFWY') in (1, '1'):
             status = 'violation'
-        elif 'YYZT' not in row and row.get('FBZT') != '1':
+        elif row.get('FBZT') != '1':
             # A booking record exists but the school did not confirm its publication status.
             status = 'unknown'
         else:
             status = 'reserved'
     counted = (status == 'reserved' and category in GOAL_CATEGORIES
-               and not test_notice({'HDMC': title}))
+               and not test_notice({'JZMC': title}))
     return dict(wid=wid, title=title, category=category,
                 start=parsed_interval[0].timestamp() if parsed_interval else 0.0,
                 end=parsed_interval[1].timestamp() if parsed_interval else 0.0,
@@ -308,7 +301,7 @@ def success_reservation_view(lecture: Lecture) -> dict[str, Any]:
                 start=lecture.start.timestamp(), end=lecture.end.timestamp(),
                 location=lecture.campus, online=lecture.online, status='reserved',
                 counted=(lecture.category in GOAL_CATEGORIES
-                         and not test_notice({'HDMC': lecture.title})))
+                         and not test_notice({'JZMC': lecture.title})))
 
 
 # Structural errors that make a background "my activities" snapshot unusable. Unresolved
@@ -378,9 +371,9 @@ def select_candidates(rows: list[dict[str, Any]], settings: Settings, current: P
             if seen.get(wid) is not row:
                 continue
             identity = {'wid': wid}
-        category = category_name(row.get('JZXL_DISPLAY', row.get('HDLX_DISPLAY')))
+        category = category_name(row.get('JZXL_DISPLAY'))
         if test_notice(row):
-            title = row.get('JZMC', row.get('HDMC'))
+            title = row.get('JZMC')
             details.append(dict(title=title if isinstance(title, str) else '',
                                 reason='notice_test_only',
                                 reservation_start=None, reservation_end=None, **identity))
@@ -393,7 +386,7 @@ def select_candidates(rows: list[dict[str, Any]], settings: Settings, current: P
                                    if row.get(field) is not None else None)
                 except ValueError:
                     window[key] = None
-            title = row.get('JZMC', row.get('HDMC'))
+            title = row.get('JZMC')
             details.append(dict(title=title if isinstance(title, str) else '',
                                 reason='category_not_allowed', **window, **identity))
             continue
@@ -409,7 +402,7 @@ def select_candidates(rows: list[dict[str, Any]], settings: Settings, current: P
                 continue
             window = {key: moment(row[field]).isoformat(timespec='seconds') if row.get(field) is not None else None
                       for key, field in (('reservation_start', 'YYKSSJ'), ('reservation_end', 'YYJSSJ'))}
-            details.append(dict(title=row.get('JZMC', row.get('HDMC')),
+            details.append(dict(title=row.get('JZMC'),
                                 reason='invalid_activity_time', **window, **identity))
             continue
         if lecture.wid in booked or lecture.availability == 'already_reserved':

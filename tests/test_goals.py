@@ -6,7 +6,8 @@ import pytest
 import seu_reserve.app as app_module
 from seu_reserve.app import Settings
 from seu_reserve.model import (COFFEE_CATEGORY, GOAL_CATEGORIES, SERIES_CATEGORIES,
-                               category_name, moment, progress, test_notice as is_test_notice)
+                               category_name, confirmed_reservation, moment, progress,
+                               test_notice as is_test_notice)
 from seu_reserve.poller import Snapshot
 from test_app import FakePoller, School, execute, interrupted, lecture, native_activity
 
@@ -20,7 +21,7 @@ def attended(count=8):
     The historical name is kept because other test modules import it; attendance is irrelevant
     to the current reference target, so ``SFDK`` is only present as an ignored school field.
     """
-    return [lecture(f'history-{i}', YYZT='已预约', SFDK='1',
+    return [lecture(f'history-{i}', SFDK='1',
                     HDLX_DISPLAY=SERIES_CATEGORIES[i % 4],
                     KSSJ=f'2020-01-{i + 1:02} 10:00:00', JSSJ=f'2020-01-{i + 1:02} 11:00:00')
             for i in range(count)]
@@ -47,7 +48,7 @@ def test_eight_valid_reservations_cover_the_reference_target():
 def test_reference_target_requires_eight_reservations_and_each_required_category():
     all_psychology = attended(8)
     for row in all_psychology:
-        row['HDLX_DISPLAY'] = PSYCHOLOGY
+        row['JZXL_DISPLAY'] = PSYCHOLOGY
     current = progress(all_psychology, 0)
     assert current.total == 8
     assert not current.complete
@@ -55,8 +56,8 @@ def test_reference_target_requires_eight_reservations_and_each_required_category
 
     without_art = attended(8)
     for row in without_art:
-        if row['HDLX_DISPLAY'] == ART:
-            row['HDLX_DISPLAY'] = OTHER
+        if row['JZXL_DISPLAY'] == ART:
+            row['JZXL_DISPLAY'] = OTHER
     current = progress(without_art, 0)
     assert current.total == 8
     assert not current.complete
@@ -76,14 +77,14 @@ def test_attendance_fields_no_longer_affect_the_reference_target(changes):
 
 
 def test_breached_reservation_is_not_counted():
-    breach = lecture('breach', YYZT='已预约', SFDK='1', SFWY='1')
+    breach = lecture('breach', SFDK='1', SFWY='1')
     current = progress(attended(7) + [breach], 0)
     assert current.total == 7
     assert not current.complete
 
 
 def test_withdrawn_reservation_is_not_counted():
-    withdrawn = lecture('withdrawn', YYZT='已预约', FBZT='-1')
+    withdrawn = lecture('withdrawn', FBZT='-1')
     current = progress(attended(7) + [withdrawn], 0)
     assert current.total == 7
     assert not current.complete
@@ -94,7 +95,7 @@ def test_withdrawn_reservation_is_not_counted():
 def test_salon_reservations_are_not_counted(category, checked):
     assert category_name(category) == COFFEE_CATEGORY
     assert COFFEE_CATEGORY not in GOAL_CATEGORIES
-    row = lecture('salon-history', YYZT='已预约', SFDK=checked, HDLX_DISPLAY=category)
+    row = lecture('salon-history', SFDK=checked, HDLX_DISPLAY=category)
     assert progress(attended(7) + [row], 0) == progress(attended(7), 0)
     complete = progress(attended(8) + [row], 0)
     assert complete.total == 8 and complete.complete
@@ -102,7 +103,7 @@ def test_salon_reservations_are_not_counted(category, checked):
 
 @pytest.mark.parametrize('category', ['通知公告', '', None, 42, '未知类别'])
 def test_unreadable_or_non_goal_categories_are_ignored(category):
-    row = lecture('other', YYZT='已预约', HDLX_DISPLAY=category)
+    row = lecture('other', HDLX_DISPLAY=category)
     assert progress([row], 0).total == 0
 
 
@@ -127,15 +128,18 @@ def test_conflicting_duplicate_activity_is_rejected(changes):
 def test_unknown_publication_status_is_treated_as_reserved():
     # The school frontend treats any "my activity" row with HD_WID as a booking and only
     # FBZT '-1' as cancelled; an unknown value must not crash progress or drop the record.
-    assert progress([lecture('bad', YYZT='已预约', FBZT='unknown')], 0).total == 1
-    # A native row with an unconfirmed publication status protects dedup/conflict checks but is
-    # not counted toward the reference target.
+    row = lecture('bad', FBZT='unknown')
+    assert confirmed_reservation(row) is True
+    # It protects dedup/conflict checks but is not counted toward the reference target.
+    assert progress([row], 0).total == 0
     assert progress([native_activity(HD_WID='native-booking', FBZT='unknown')], 0).total == 0
 
 
 def test_unknown_reservation_status_is_rejected():
+    row = lecture('bad')
+    row.pop('HD_WID')
     with pytest.raises(ValueError, match='reservation_status_unknown'):
-        progress([lecture('bad', YYZT='unknown')], 0)
+        progress([row], 0)
 
 
 def test_reaching_the_reference_target_keeps_running_and_booking(tmp_path):
@@ -171,7 +175,7 @@ def test_reaching_the_reference_target_keeps_running_and_booking(tmp_path):
 def test_unreadable_category_reservation_is_excluded_but_not_blocking(tmp_path):
     # The unknown-category record cannot count toward the reference target, but its readable
     # interval must still protect the conflict check; a non-overlapping candidate is booked.
-    uncertain = lecture('uncertain', YYZT='已预约', HDLX_DISPLAY='未知类别')
+    uncertain = lecture('uncertain', HDLX_DISPLAY='未知类别')
     assert progress([uncertain], 0).total == 0
     school = School()
     school.mine = [uncertain]
@@ -182,10 +186,10 @@ def test_unreadable_category_reservation_is_excluded_but_not_blocking(tmp_path):
 
 
 @pytest.mark.parametrize('changes', [
-    {'KSSJ': 'invalid'}, {'YYZT': 'unknown'},
+    {'JZSJ': 'invalid'}, {'HD_WID': None},
 ])
 def test_structural_history_errors_still_block_new_submissions(tmp_path, changes):
-    row = lecture('uncertain', YYZT='已预约')
+    row = lecture('uncertain')
     row.update(changes)
     school = School()
     school.mine = [row]
@@ -196,7 +200,7 @@ def test_structural_history_errors_still_block_new_submissions(tmp_path, changes
 
 
 def test_unknown_publication_status_does_not_block_new_submissions(tmp_path):
-    row = lecture('uncertain', YYZT='已预约')
+    row = lecture('uncertain')
     row.update(FBZT='unknown')
     school = School()
     school.mine = [row]
@@ -207,7 +211,7 @@ def test_unknown_publication_status_does_not_block_new_submissions(tmp_path):
 
 
 def test_conflicting_duplicate_history_blocks_new_submissions(tmp_path):
-    row = lecture('duplicate', YYZT='已预约')
+    row = lecture('duplicate')
     school = School()
     school.mine = [row, {**row, 'SFWY': '1'}]
     school.activities = [lecture('next-law', HDLX_DISPLAY=LAW,
@@ -232,7 +236,7 @@ def test_salon_booking_follows_configuration_without_counting(tmp_path, category
 
 def test_salon_reservation_still_blocks_conflicting_lectures(tmp_path):
     school = School()
-    salon = lecture('coffee-booked', YYZT='已预约', HDLX_DISPLAY=COFFEE_CATEGORY,
+    salon = lecture('coffee-booked', HDLX_DISPLAY=COFFEE_CATEGORY,
                     SFDK=None, SFWY=None)
     school.mine = [dict(salon)]
     school.activities = [lecture('conflicting'), lecture('safe',
@@ -248,7 +252,7 @@ def test_salon_reservation_still_blocks_conflicting_lectures(tmp_path):
 
 def test_salon_with_unknown_conflict_time_still_blocks_new_submissions(tmp_path):
     school = School()
-    school.mine = [lecture('coffee-booked', YYZT='已预约', HDLX_DISPLAY=COFFEE_CATEGORY,
+    school.mine = [lecture('coffee-booked', HDLX_DISPLAY=COFFEE_CATEGORY,
                            KSSJ='unknown')]
     school.activities = [lecture()]
     assert execute(school, tmp_path) == 130
@@ -279,7 +283,7 @@ def test_confirmed_salon_receipt_blocks_conflicting_lectures_without_counting(tm
 
 @pytest.mark.parametrize('title', ['系统测试讲座', '请勿预约', '购票公告'])
 def test_notice_titles_are_excluded_from_progress_and_selection(tmp_path, title):
-    row = lecture('notice', YYZT='已预约', HDLX_DISPLAY=COFFEE_CATEGORY, HDMC=title)
+    row = lecture('notice', HDLX_DISPLAY=COFFEE_CATEGORY, HDMC=title)
     assert is_test_notice(row)
     assert progress(attended(7) + [row], 0).total == 7
     school = School()
@@ -307,7 +311,7 @@ def test_real_school_reservation_fields_are_counted_and_duplicates_are_not():
 
 def test_read_only_check_rejects_structural_history_errors_without_creating_state(tmp_path):
     school = School()
-    school.mine = [lecture('uncertain', YYZT='unknown')]
+    school.mine = [lecture('uncertain', HD_WID=None)]
     directory = tmp_path / 'unused'
     assert execute(school, directory, check_only=True) == 1
     assert not directory.exists() and not school.submitted

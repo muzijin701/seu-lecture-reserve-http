@@ -107,7 +107,7 @@ def test_no_daily_report_at_twenty_and_no_report_timestamp(tmp_path, smtp):
 
 def test_query_failure_mails_once_after_five_minutes_and_recovery_does_not(tmp_path, smtp):
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     school.query_statuses = [503] * 300
     state, waits, wait = advancing(1000.0, 5)
     assert mailed_run(school, tmp_path, clock=lambda: state['now'], sleep=wait) == 130
@@ -135,7 +135,7 @@ def test_query_failure_mails_once_after_five_minutes_and_recovery_does_not(tmp_p
 
 def test_new_outage_after_recovery_alerts_again_after_five_minutes(tmp_path, smtp):
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     school.query_statuses = [503] * 300
     state, waits, wait = advancing(1000.0, 5)
     assert mailed_run(school, tmp_path, clock=lambda: state['now'], sleep=wait) == 130
@@ -153,7 +153,7 @@ def test_new_outage_after_recovery_alerts_again_after_five_minutes(tmp_path, smt
 
 def test_partial_recovery_does_not_clear_query_alert(tmp_path, smtp):
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     school.query_statuses = [503] * 300
     state, waits, wait = advancing(1000.0, 5)
     assert mailed_run(school, tmp_path, clock=lambda: state['now'], sleep=wait) == 130
@@ -187,7 +187,7 @@ def test_authentication_alert_attempt_survives_restart_even_if_mail_failed(tmp_p
 
 def test_query_alert_attempt_survives_restart_even_if_mail_failed(tmp_path):
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     school.query_statuses = [503] * 300
     events = []
     def notify(event):

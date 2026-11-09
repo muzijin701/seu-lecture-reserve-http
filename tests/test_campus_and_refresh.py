@@ -256,7 +256,7 @@ def test_new_background_history_replaces_a_still_cached_history(tmp_path, monkey
         if len(waits) > 1:
             raise KeyboardInterrupt
         now[0] += 12
-        FakeHistoryPoller.rows = [lecture('external', YYZT='已预约')]
+        FakeHistoryPoller.rows = [lecture('external')]
 
     monkeypatch.setattr(FakePoller, 'on_timeout', advance)
     assert execute(school, tmp_path, clock=lambda: now[0], sleep=interrupted,

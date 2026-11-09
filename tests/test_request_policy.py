@@ -184,7 +184,7 @@ def test_next_candidate_submits_while_confirmed_success_history_is_in_flight(tmp
             if endpoint == 'queryMyActivityList.do' and self.submitted:
                 self.history_reads_after_submission += 1
                 if self.history_reads_after_submission == 1:
-                    self.activities = [{**one, 'YYZT': '已预约'}, two]
+                    self.activities = [{**one, }, two]
                     history_started.set()
                     assert release.wait(4)
             result = super().request(method, url, **kwargs)

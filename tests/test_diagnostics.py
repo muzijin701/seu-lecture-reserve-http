@@ -47,7 +47,7 @@ def details(output):
 @pytest.mark.parametrize('excluded', [
     {'JZXL_DISPLAY': '通知公告'},
     {'JZXL_DISPLAY': SERIES_CATEGORIES[1]},
-    {'HDLX_DISPLAY': '通知公告', 'HDMC': 42, 'YYKSSJ': 'invalid'},
+    {'JZXL_DISPLAY': '通知公告', 'JZMC': 42, 'YYKSSJ': 'invalid'},
 ])
 @pytest.mark.parametrize('check_only', [False, True])
 def test_excluded_category_missing_fields_does_not_block_target_or_status(
@@ -139,7 +139,7 @@ def test_check_preserves_the_task_and_private_titles_are_not_logged(tmp_path, ca
 
 def test_selection_and_mail_evidence_survive_restart_and_unknown_fields_are_not_printed(tmp_path, capsys):
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     assert execute(school, tmp_path, clock=lambda: 1000) == 130
     saved = json.loads((tmp_path / 'task.json').read_text())
     saved['selection']['activities'][0]['extra'] = 'PRIVATE EXTRA'
@@ -147,7 +147,7 @@ def test_selection_and_mail_evidence_survive_restart_and_unknown_fields_are_not_
                            last_mail_event='query_failure', last_mail_duration_seconds=1.25)
     path = tmp_path / 'task.json'
     path.write_text(json.dumps(saved))
-    school.mine = attended(5) + [lecture(f'planned-{i}', YYZT='已预约', HDLX_DISPLAY=SERIES_CATEGORIES[3],
+    school.mine = attended(5) + [lecture(f'planned-{i}', HDLX_DISPLAY=SERIES_CATEGORIES[3],
         KSSJ=f'2030-01-0{i + 1} 10:00:00', JSSJ=f'2030-01-0{i + 1} 11:00:00') for i in range(3)]
     assert execute(school, tmp_path, notify=None, clock=lambda: 1100) == 130
     capsys.readouterr()

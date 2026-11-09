@@ -28,7 +28,7 @@ def has_event(directory, name):
 
 def test_absolute_wait_subtracts_time_spent_flushing_the_checkpoint(tmp_path, monkeypatch):
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     now = [1000.0]
     original = app.Task.save
     saves_in_wait = []
@@ -60,7 +60,7 @@ def test_log_handles_close_before_releasing_the_account_checkpoint_lock(tmp_path
     monkeypatch.setattr(app.LocalLogs,'close',close_logs)
     monkeypatch.setattr(app.Task,'close',close_task)
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     assert execute(school,tmp_path)==130
 
 

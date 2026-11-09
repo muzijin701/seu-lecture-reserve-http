@@ -24,7 +24,7 @@ def category_name(value: Any) -> Any:
 
 
 def test_notice(row: dict[str, Any]) -> bool:
-    title = row.get('HDMC', row.get('JZMC'))
+    title = row.get('JZMC')
     return isinstance(title, str) and any(word in title for word in ('系统测试', '请勿预约', '购票'))
 
 
@@ -71,7 +71,7 @@ def progress(rows: list[dict[str, Any]], now: float) -> Progress:
         seen[wid] = row
         if not confirmed_reservation(row):
             continue
-        if 'YYZT' not in row and row.get('FBZT') != '1':
+        if row.get('FBZT') != '1':
             # A booking record whose publication status the school did not confirm still protects
             # dedup and conflict checks, but it is not counted toward the reference target.
             continue
@@ -83,7 +83,7 @@ def progress(rows: list[dict[str, Any]], now: float) -> Progress:
             breached = '0'
         if breached == '1':
             continue
-        category = category_name(row.get('JZXL_DISPLAY', row.get('HDLX_DISPLAY')))
+        category = category_name(row.get('JZXL_DISPLAY'))
         if not isinstance(category, str) or category not in GOAL_CATEGORIES:
             continue
         counted[category] += 1
@@ -129,8 +129,8 @@ def moment(value: Any) -> datetime:
 
 
 def interval(row: dict[str, Any]) -> tuple[datetime, datetime]:
-    start = moment(row.get('KSSJ', row.get('HDKSSJ', row.get('JZSJ'))))
-    end = moment(row.get('JSSJ', row.get('HDJSSJ')))
+    start = moment(row.get('JZSJ'))
+    end = moment(row.get('HDJSSJ'))
     if end <= start:
         raise ValueError('interval_invalid')
     return start, end
@@ -145,16 +145,11 @@ def headcount(value: Any) -> int | None:
 
 
 def reserved(row: dict[str, Any]) -> bool:
-    # The school UI identifies my reservations by the presence of HD_WID; only FBZT '-1'
+    # The school identifies my reservations by the presence of HD_WID; only FBZT '-1'
     # cancels the record. Unknown or missing FBZT is treated conservatively as reserved so a
     # schema change cannot silently drop an existing booking from conflict checks.
-    if 'YYZT' not in row and isinstance(row.get('HD_WID'), str) and row['HD_WID']:
+    if isinstance(row.get('HD_WID'), str) and row['HD_WID']:
         return row.get('FBZT') != '-1'
-    status = row.get('YYZT')
-    if status in ('已预约', '预约成功', '取消预约'):
-        return True
-    if status in ('已取消', '取消成功', '未预约'):
-        return False
     raise ValueError('reservation_status_unknown')
 
 
@@ -175,12 +170,10 @@ def reservation_display(rows: list[dict[str, Any]], now: float) -> list[dict[str
         start, end = interval(row)
         if end.timestamp() <= now:
             continue
-        title = row.get('JZMC', row.get('HDMC', ''))
-        category = category_name(row.get('JZXL_DISPLAY', row.get('HDLX_DISPLAY', '')))
+        title = row.get('JZMC', '')
+        category = category_name(row.get('JZXL_DISPLAY', ''))
         location = row.get('JZDD', '')
-        online = row.get('IS_ONLINE')
-        if isinstance(title, str) and title.startswith(('【线上】', '【线下】')):
-            online = title.startswith('【线上】')
+        online = title.startswith('【线上】') if isinstance(title, str) else None
         result[wid] = dict(wid=wid, title=title[:512] if isinstance(title, str) else '',
                            category=category[:512] if isinstance(category, str) else '',
                            location=location[:512] if isinstance(location, str) else '',
@@ -213,57 +206,43 @@ class Lecture:
 
     @classmethod
     def read(cls, row: dict[str, Any], *, now: float) -> 'Lecture':
-        native = 'YYZT' not in row or any(key in row for key in ('JZMC', 'JZXL_DISPLAY', 'YYKSSJ', 'YYJSSJ'))
         taken, capacity = headcount(row.get('YYRS')), headcount(row.get('HDZRS'))
-        title = row.get('JZMC' if native else 'HDMC')
-        category = category_name(row.get('JZXL_DISPLAY' if native else 'HDLX_DISPLAY'))
+        title = row.get('JZMC')
+        category = category_name(row.get('JZXL_DISPLAY'))
         location = row.get('JZDD')
         if not isinstance(title, str) or not title.strip() or not isinstance(category, str) or not category.strip():
             raise ValueError('lecture_schema_unknown')
         if not isinstance(location, str) or not location.strip():
             raise ValueError('location_missing')
-        opens = closes = None
-        if native:
-            if not title.startswith(('【线上】', '【线下】')):
-                raise ValueError('lecture_schema_unknown')
-            online = title.startswith('【线上】')
-            try:
-                opens, closes = moment(row.get('YYKSSJ')), moment(row.get('YYJSSJ'))
-            except ValueError:
-                raise ValueError('lecture_schema_unknown') from None
-            if closes <= opens:
-                raise ValueError('lecture_schema_unknown')
-            opens_at = opens.timestamp()
-            school_started = row.get('SFKSYY') in (1, '1')
-            school_now = row.get(SCHOOL_NOW)
-            school_opened = (isinstance(school_now, (int, float))
-                             and float(school_now) >= opens_at)
-            opened = school_started or school_opened or now >= opens_at + 0.100
-            # Match the school frontend: only FBZT '-1' means cancelled; the listed booking
-            # marker decides reserved; unknown publication values stay usable.
-            if row.get('FBZT') == '-1':
-                availability = 'not_reservable'
-            elif row.get('YY_WID'):
-                availability = 'already_reserved'
-            elif now > closes.timestamp():
-                availability = 'reservation_ended'
-            elif not opened:
-                availability = 'reservation_not_started'
-            elif taken is not None and capacity is not None and taken >= capacity:
-                availability = 'capacity_full'
-            else:
-                availability = 'candidate'
+        if not title.startswith(('【线上】', '【线下】')):
+            raise ValueError('lecture_schema_unknown')
+        online = title.startswith('【线上】')
+        try:
+            opens, closes = moment(row.get('YYKSSJ')), moment(row.get('YYJSSJ'))
+        except ValueError:
+            raise ValueError('lecture_schema_unknown') from None
+        if closes <= opens:
+            raise ValueError('lecture_schema_unknown')
+        opens_at = opens.timestamp()
+        school_started = row.get('SFKSYY') in (1, '1')
+        school_now = row.get(SCHOOL_NOW)
+        school_opened = (isinstance(school_now, (int, float))
+                         and float(school_now) >= opens_at)
+        opened = school_started or school_opened or now >= opens_at + 0.100
+        # Match the school frontend: only FBZT '-1' means cancelled; the listed booking
+        # marker decides reserved; unknown publication values stay usable.
+        if row.get('FBZT') == '-1':
+            availability = 'not_reservable'
+        elif row.get('YY_WID'):
+            availability = 'already_reserved'
+        elif now > closes.timestamp():
+            availability = 'reservation_ended'
+        elif not opened:
+            availability = 'reservation_not_started'
+        elif taken is not None and capacity is not None and taken >= capacity:
+            availability = 'capacity_full'
         else:
-            explicit_online = row.get('IS_ONLINE')
-            if not isinstance(explicit_online, bool) or row['YYZT'] not in (
-                    '预约', '已预约', '预约成功', '取消预约', '已取消', '取消成功', '未预约',
-                    '未开放', '已结束', '已满', '活动取消'):
-                raise ValueError('lecture_schema_unknown')
-            online = explicit_online
-            availability = {'预约': 'candidate', '未开放': 'reservation_not_started',
-                            '已结束': 'reservation_ended', '已满': 'capacity_full',
-                            '已预约': 'already_reserved', '预约成功': 'already_reserved',
-                            '取消预约': 'already_reserved'}.get(row['YYZT'], 'not_reservable')
+            availability = 'candidate'
         wid = activity_id(row)
         match = re.match(r'^(.+?校区)', location)
         start, end = interval(row)

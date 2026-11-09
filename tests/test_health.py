@@ -41,7 +41,7 @@ def test_successful_scan_is_observable_while_running_and_after_stop(tmp_path, ca
 
 def test_status_displays_health_and_selection_snapshot_fields(tmp_path, capsys):
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     assert execute(school, tmp_path, clock=lambda: 1000, notify=None) == 130
     capsys.readouterr()
     show_status(tmp_path)
@@ -153,7 +153,7 @@ def test_unconfirmed_submissions_are_recorded_but_not_mailed(tmp_path):
     assert execute(school, tmp_path, notify=events.append) == 130
     assert events == []
     assert school.submitted == ['one']
-    school.mine = [{**lecture('one'), 'HD_WID': 'one', 'YYZT': '已预约'}]
+    school.mine = [{**lecture('one'), 'HD_WID': 'one', }]
     assert execute(school, tmp_path, notify=events.append) == 130
     assert events == []
     assert school.submitted == ['one', 'two']

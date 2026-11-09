@@ -26,7 +26,6 @@ class ActivitySchool(School):
     def request(self, method, url, **kwargs):
         response = super().request(method, url, **kwargs)
         if urlsplit(url).path.endswith('addReservation.do') and self.mine:
-            self.mine[-1].pop('YYZT', None)
             self.mine[-1].update(SFDK='0', SFWY='0')
         return response
 
@@ -167,7 +166,7 @@ def test_school_time_before_open_still_waits_without_other_signals(tmp_path):
 def test_native_activity_still_obeys_existing_reservation_conflicts(tmp_path):
     school = School()
     school.activities = [activity()]
-    school.mine = [lecture('booked', YYZT='已预约')]
+    school.mine = [lecture('booked')]
     assert execute(school, tmp_path, clock=lambda: OPEN) == 130
     assert not school.submitted
 

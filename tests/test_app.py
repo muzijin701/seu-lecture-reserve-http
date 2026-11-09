@@ -105,7 +105,7 @@ class School:
                 payload = self.submit_replies.pop(0)
                 response._content = json.dumps(payload).encode()
                 return response
-            self.mine.append({**next(row for row in self.activities if row.get('WID') == wid), 'YYZT': '已预约', 'HD_WID': wid})
+            self.mine.append({**next(row for row in self.activities if row.get('WID') == wid), 'HD_WID': wid})
             payload = {'code': 0, 'datas': 1}
         elif path.endswith('needCaptcha'):
             payload = {"code": 200}
@@ -118,9 +118,21 @@ def interrupted(_):
 
 
 def lecture(wid='one', **changes):
-    return {'WID': wid, 'HDMC': '测试讲座', 'HDLX_DISPLAY': '人文与科学素养系列讲座_心理健康',
-            'KSSJ': '2030-01-01 10:00:00', 'JSSJ': '2030-01-01 11:00:00',
-            'IS_ONLINE': True, 'JZDD': '线上', 'YYZT': '预约', 'SFDK': '0', 'SFWY': '0', **changes}
+    # Native school fields; history-oriented keywords are translated here for fixture brevity.
+    title = changes.pop('HDMC', '测试讲座')
+    category = changes.pop('HDLX_DISPLAY', '人文与科学素养系列讲座_心理健康')
+    online = changes.pop('IS_ONLINE', True)
+    start = changes.pop('KSSJ', '2030-01-01 10:00:00')
+    end = changes.pop('JSSJ', '2030-01-01 11:00:00')
+    if isinstance(title, str) and title and not title.startswith(('【线上】', '【线下】')):
+        title = ('【线上】' if online is not False else '【线下】') + title
+    row = {'WID': wid, 'HD_WID': wid, 'JZMC': title, 'JZXL_DISPLAY': category,
+           'JZDD': '线上' if online is not False else '线下',
+           'KSSJ': start, 'JSSJ': end, 'JZSJ': start, 'HDJSSJ': end,
+           'YYKSSJ': '2029-12-31 19:00:00', 'YYJSSJ': '2030-01-01 09:00:00',
+           'FBZT': '1', 'SFKSYY': 1, 'SFDK': '0', 'SFWY': '0'}
+    row.update(changes)
+    return row
 
 
 def native_activity(wid='one', *, opens='2026-10-18 12:00:00',
@@ -785,7 +797,7 @@ def test_successful_receipt_records_confirmed_reservation_and_views(tmp_path):
     assert saved['status'] == 'scanning' and saved['activity'] == ''
     confirmed = saved['confirmed_reservations']
     assert set(confirmed) == {'one'}
-    assert confirmed['one']['title'] == '测试讲座'
+    assert confirmed['one']['title'] == '【线上】测试讲座'
     assert confirmed['one']['category'] == '人文与科学素养系列讲座_心理健康'
     assert (tmp_path / 'events.log').read_text().count('event=reservation_succeeded') == 1
     my_rows = saved['my_activities_snapshot']['rows']
@@ -986,7 +998,7 @@ def test_school_cancelled_activity_does_not_block_booking(tmp_path):
     assert school.submitted == ['one']
 
 
-@pytest.mark.parametrize('changes', [{'FBZT': 'unknown'}, {'HD_WID': None}, {'YYZT': 'unknown'},
+@pytest.mark.parametrize('changes', [{'FBZT': 'unknown'}, {'HD_WID': None}, {'HD_WID': None},
                                      {'JZSJ': 'invalid'}, {'HDJSSJ': None}])
 def test_unknown_school_reservation_fields_still_block_submission(tmp_path, changes):
     school = School()
@@ -1023,10 +1035,10 @@ def test_invalid_business_response_never_allows_submission(tmp_path, payload):
     ({}, {'online': False}, []),
     ({'IS_ONLINE': False, 'JZDD': '无锡校区教室'}, {'offline': False, 'campuses': ('无锡校区',)}, []),
     ({'KSSJ': 'invalid'}, {}, []),
-    ({}, {}, [{**lecture('old'), 'YYZT': '已预约', 'JSSJ': '2030-01-01 10:00:00',
+    ({}, {}, [{**lecture('old'), 'JSSJ': '2030-01-01 10:00:00',
                'KSSJ': '2030-01-01 09:00:00'}]),
-    ({}, {}, [{**lecture('old'), 'YYZT': '已预约', 'KSSJ': 'unknown'}]),
-    ({}, {}, [{**lecture('old'), 'YYZT': 'unknown'}]),
+    ({}, {}, [{**lecture('old'), 'KSSJ': 'unknown'}]),
+    ({}, {}, [{**lecture('old'), 'HD_WID': None}]),
 ])
 def test_all_filters_and_conflict_uncertainty_block_booking(tmp_path, changes, filters, mine):
     school = School()
@@ -1043,7 +1055,7 @@ def test_category_order_precedes_time_and_title_order(tmp_path):
                                  HDLX_DISPLAY='人文与科学素养系列讲座_法律'),
                          lecture('late', HDMC='second title', KSSJ='2030-01-02 10:00:00',
                                  JSSJ='2030-01-02 11:00:00')]
-    settings = Settings(state_dir=tmp_path, titles=('first title', 'second title'))
+    settings = Settings(state_dir=tmp_path, titles=('【线上】first title', '【线上】second title'))
     assert execute(school, tmp_path, settings=settings) == 130
     assert school.submitted == ['late']
 
@@ -1125,7 +1137,7 @@ def test_gateway_steps_and_application_cas_reuse_preserve_service_but_use_https(
 def test_withdrawn_record_does_not_block_a_conflicting_candidate(tmp_path):
     school = School()
     school.activities = [lecture('new')]
-    school.mine = [{**lecture('old'), 'HD_WID': 'old', 'YYZT': '已预约', 'FBZT': '-1'}]
+    school.mine = [{**lecture('old'), 'HD_WID': 'old', 'FBZT': '-1'}]
     assert execute(school, tmp_path) == 130
     assert school.submitted == ['new']
 
@@ -1172,7 +1184,7 @@ def test_non_ascii_ocr_is_retried_without_submitting(tmp_path):
 
 def test_query_failure_alerts_once_after_five_minutes_and_recovery_clears_it(tmp_path):
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     school.query_statuses = [503] * 400
     events, delays = [], []
     now = 1000.0
@@ -1206,7 +1218,7 @@ def test_query_failure_alerts_once_after_five_minutes_and_recovery_clears_it(tmp
 
 def test_unsupported_activity_schema_alerts_instead_of_looking_like_empty_list(tmp_path):
     school = School()
-    school.activities = [lecture(IS_ONLINE=None)]
+    school.activities = [{**lecture(), 'JZMC': 42}]
     events = []
     waits = []
 

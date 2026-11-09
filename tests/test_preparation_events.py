@@ -150,7 +150,7 @@ def test_activity_auth_recovery_uses_a_new_captcha_and_waits_for_fresh_history(t
     history_waiting, release, stopped = threading.Event(), threading.Event(), threading.Event()
     trace = {'logins': 0, 'codes': 0, 'expired': False}
     school = School()
-    school.activities = [lecture(YYZT='未开放')]
+    school.activities = [lecture(SFKSYY=0)]
     request, authenticate = school.request, Client.authenticate
 
     def login(self):
