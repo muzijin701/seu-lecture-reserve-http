@@ -160,7 +160,7 @@ def progress_rows(history: list[dict[str, Any]], bookings: Mapping[str, Any] | N
         if end.timestamp() <= now:
             continue
         rows = [row for row in rows if activity_id(row) != wid]
-        rows.append({'HD_WID': wid, 'YYZT': '已预约', 'JZXL_DISPLAY': category,
+        rows.append({'HD_WID': wid, 'FBZT': '1', 'JZXL_DISPLAY': category,
                      'HDMC': entry.get('title', ''), 'JZDD': entry.get('location', ''),
                      'IS_ONLINE': entry.get('online'),
                      'KSSJ': start.strftime('%Y-%m-%d %H:%M:%S'),
@@ -977,7 +977,6 @@ def run(settings: Settings, *, session: Any = None,
         # must not log the same confirmation again.
         diagnostic('reservation_confirmed', wid=wid, source=source)
         step_recovered()
-        clear_alert('reservation_unconfirmed')
         emit('reservation_succeeded', details=success_mail_details(lecture) if lecture else None)
         # A successful receipt is a "my activities" refresh event (no polling loop waits on it).
         trigger_history_refresh()

@@ -269,6 +269,7 @@ class Task:
     def __init__(self, directory: Path, username: str):
         directory.mkdir(parents=True, exist_ok=True)
         self.directory = directory
+        self.username = username
         self.path = directory / 'task.json'
         self.lock = open_nofollow(directory / 'task.lock', os.O_CREAT | os.O_RDWR)
         try:
@@ -295,7 +296,8 @@ class Task:
                 alerts = data.get('alerts', {})
                 if (not isinstance(alerts, dict)
                         or any(key not in ('query_failure', 'authentication_required', 'task_failed',
-                                           'reservation_step_failure', 'authentication_rejected')
+                                           'reservation_step_failure', 'authentication_rejected',
+                                           'unexpected_failure')
                                for key in alerts)
                         or any(type(value) not in (int, float) or not math.isfinite(value)
                                or not 0 <= value <= 253402214400 for value in alerts.values())):

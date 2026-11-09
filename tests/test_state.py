@@ -12,6 +12,19 @@ from seu_reserve.state import (FINGERPRINT_FILE, FINGERPRINT_PATTERN, TRUST_COOK
                                load_trust_cookies, open_nofollow, save_trust_cookies)
 
 
+def test_unexpected_failure_alert_key_reloads_as_valid_state(tmp_path):
+    # Each major alert keeps its own persisted dedupe key; a reload must accept it.
+    task = Task(tmp_path, 'test-user')
+    task.data.setdefault('alerts', {})['unexpected_failure'] = 1000
+    task.save()
+    task.close()
+    reopened = Task(tmp_path, 'test-user')
+    try:
+        assert reopened.data['alerts']['unexpected_failure'] == 1000
+    finally:
+        reopened.close()
+
+
 @pytest.mark.parametrize('booking', [
     [], {'start': True}, {'start': float('inf')}, {'online': 'true'},
     {'start': 100, 'end': 99}, {'title': []}, {'category': 1},

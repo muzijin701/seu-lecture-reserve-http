@@ -9,6 +9,7 @@ import requests
 
 from seu_reserve.app import Settings, run
 from seu_reserve.cli import main, show_status
+from seu_reserve.mail import mail_history
 from seu_reserve.model import moment
 from test_app import School, execute, interrupted, lecture
 from test_goals import attended
@@ -69,6 +70,31 @@ def test_booking_and_goal_completion_are_recorded_but_not_mailed(tmp_path, smtp)
     assert json.loads((tmp_path / 'task.json').read_text())['status'] == 'scanning'
 
 
+def test_success_mail_is_short_and_human_readable(tmp_path, smtp):
+    school = School()
+    school.activities = [lecture()]
+    assert run(Settings(state_dir=tmp_path, mail_success=True), session=school,
+               environ=MAIL, background_poller=False, sleep=interrupted,
+               clock=lambda: 1000, prompt=interrupted, recognize=lambda _: '1234') == 130
+    assert smtp.send_message.call_count == 1
+    message = smtp.send_message.call_args.args[0]
+    body = message.get_content()
+    assert message['Subject'].startswith('【东南大学讲座预约·')
+    assert '预约成功' in message['Subject']
+    assert '本次：' in body and '进度：' in body and '账号：' in body
+    assert '账号：user' in body
+    assert '不需要你操作' in body
+    assert '事件：' not in body and 'uv run' not in body
+
+
+def test_removed_mail_events_reject_old_state():
+    # Removed notification events are intentionally incompatible with old state files.
+    with pytest.raises(ValueError):
+        mail_history({'last_mail_at': 1000, 'last_mail_status': 'accepted',
+                      'last_mail_error': 'none', 'last_mail_event': 'reservation_unconfirmed',
+                      'last_mail_duration_seconds': 0.1})
+
+
 def test_no_daily_report_at_twenty_and_no_report_timestamp(tmp_path, smtp):
     school = School()
     school.mine = attended(5)
@@ -88,6 +114,12 @@ def test_query_failure_mails_once_after_five_minutes_and_recovery_does_not(tmp_p
     assert waits and 4 <= waits[0] <= 6
     assert smtp.send_message.call_count == 1
     assert '查询连续失败' in smtp.send_message.call_args.args[0]['Subject']
+    message = smtp.send_message.call_args.args[0]
+    body = message.get_content()
+    assert message['Subject'].startswith('【东南大学讲座预约·')
+    assert '一般无需操作' in body
+    assert '进度：' in body and '账号：' in body
+    assert '事件：' not in body and 'uv run' not in body and '最近业务错误' not in body
     saved = json.loads((tmp_path / 'task.json').read_text())
     assert saved['query_failure_since'] == 1000 and 'query_failure' in saved['alerts']
     clear_retry(tmp_path)

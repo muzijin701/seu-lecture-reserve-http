@@ -19,7 +19,7 @@ from .model import SHANGHAI
 
 MESSAGES = {
     'test_notification': ('测试邮件', '能收到这封邮件，说明邮件配置可用。'),
-    'reservation_succeeded': ('预约成功', '学校已确认一场预约成功，记录已保存。'),
+    'reservation_succeeded': ('预约成功', '学校已确认一场预约成功，记录已保存；不需要你操作。'),
     'authentication_required': ('需要完成登录', '自动预约已暂停，等你在管理台完成短信或验证码认证。'),
     'authentication_rejected': ('账号被学校拒绝', '学校拒绝登录（账号、密码或账号状态），程序已停止自动尝试。'),
     'query_failure': ('查询连续失败', '已连续约 5 分钟无法正常查询学校列表，程序仍在自动重试。'),
