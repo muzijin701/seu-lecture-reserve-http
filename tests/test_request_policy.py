@@ -143,8 +143,8 @@ def test_transient_request_errors_never_save_backoff(tmp_path, monkeypatch, endp
     assert execute(school, tmp_path, sleep=stop) == 130
 
 
-@pytest.mark.parametrize(('opening', 'age'), [(False, 9), (True, 7)])
-def test_captcha_remains_usable_past_five_seconds_within_phase_timeout(tmp_path, monkeypatch, opening, age):
+@pytest.mark.parametrize(('opening', 'age'), [(False, 9), (True, 7), (True, 280)])
+def test_captcha_result_is_used_without_a_consumer_age_limit(tmp_path, monkeypatch, opening, age):
     start = moment('2026-10-18 12:00:00').timestamp()
     now = [start + 1 if opening else 1000.0]
     row = native_activity() if opening else lecture()

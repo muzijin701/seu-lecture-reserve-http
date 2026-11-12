@@ -115,7 +115,7 @@ def test_failed_history_refresh_keeps_the_list_owner_and_never_reads_synchronous
     assert any(entry.get('endpoint') == 'queryMyActivityList.do' for entry in errors)
 
 
-def test_a_stale_snapshot_is_never_used_for_a_submission(tmp_path, monkeypatch):
+def test_an_old_snapshot_can_still_be_used_for_a_submission(tmp_path, monkeypatch):
     monkeypatch.setattr(app, 'ActivityPoller', FakePoller)
     seed_opening_selection(tmp_path, start='2026-10-18T12:00:30+08:00')
     FakePoller.instances.clear()
@@ -130,5 +130,5 @@ def test_a_stale_snapshot_is_never_used_for_a_submission(tmp_path, monkeypatch):
     assert execute(school, tmp_path, clock=lambda: now[0], sleep=interrupted,
                    background_poller=True, settings=Settings(
                        state_dir=tmp_path, prewarm=False, captcha_prefetch=False)) == 130
-    assert not school.submitted
+    assert school.submitted == ['one']
     assert not any(url.endswith('queryActivityList.do') for _, url, _ in school.requests)

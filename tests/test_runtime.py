@@ -34,7 +34,7 @@ def test_preparation_publishes_only_after_the_session_is_released():
     notified = threading.Event()
     def fetch():
         assert release.wait(1)
-        return PreparedCaptcha('1234', 10, .1, .01, None, False)
+        return PreparedCaptcha('1234', 10, .1, .01, None)
     job = CaptchaWorker(notified.set)
     job.submit(fetch, generation=1)
     try:
@@ -73,14 +73,14 @@ def test_preparation_failure_returns_to_the_owner():
         with pytest.raises(ValueError, match='constructed_failure'):
             job.result()
         notified.clear()
-        job.submit(lambda: PreparedCaptcha('1234', 10, .1, .01, None, False), generation=2)
+        job.submit(lambda: PreparedCaptcha('1234', 10, .1, .01, None), generation=2)
         assert notified.wait(1)
         assert job.result().code == '1234'
     finally:
         job.close()
 
 
-def test_captcha_supply_retries_and_refills_after_use_or_expiry():
+def test_captcha_supply_retries_and_refills_after_use_or_scheduled_rotation():
     now = [1000.0]
     fetched = []
     updated = threading.Event()
@@ -89,9 +89,9 @@ def test_captcha_supply_retries_and_refills_after_use_or_expiry():
         fetched.append(threading.current_thread())
         if len(fetched) == 1:
             return None
-        return PreparedCaptcha(str(len(fetched)), now[0], 0, 0, None, False)
+        return PreparedCaptcha(str(len(fetched)), now[0], 0, 0, None)
 
-    supply = CaptchaSupply(fetch, clock=lambda: now[0], max_age=270,
+    supply = CaptchaSupply(fetch, clock=lambda: now[0], refresh_interval=270,
                            on_update=updated.set, on_exit=lambda: None)
     try:
         assert updated.wait(1)
@@ -104,11 +104,36 @@ def test_captcha_supply_retries_and_refills_after_use_or_expiry():
         assert updated.wait(1)
         assert supply.peek().code == '3'
         updated.clear()
-        now[0] += 270
-        supply.peek()
+        # Advance the virtual owner's clock and wake its timer without asking the consumer
+        # to reject or refresh anything.
+        with supply._condition:
+            now[0] += 270
+            supply._condition.notify_all()
         assert updated.wait(1)
         assert supply.peek().code == '4'
         assert len(set(fetched)) == 1
+    finally:
+        supply.stop()
+        supply.join()
+
+
+@pytest.mark.parametrize('clock_shift', [-10, 271])
+def test_captcha_consumers_use_the_published_code_without_an_age_check(clock_shift):
+    now = [1000.0]
+    updated = threading.Event()
+    code = PreparedCaptcha('1234', now[0], 0, 0, None)
+    supply = CaptchaSupply(lambda _: code, clock=lambda: now[0], refresh_interval=270,
+                           on_update=updated.set, on_exit=lambda: None)
+    try:
+        assert updated.wait(1)
+        # Hold the owner's timer while moving the virtual clock: publication, rather than
+        # elapsed time at the consumer, determines whether the code can be taken.
+        with supply._condition:
+            now[0] += clock_shift
+            assert supply.peek() is code
+            assert supply.take(code)
+            assert supply.peek() is None
+            assert not supply.take(code)
     finally:
         supply.stop()
         supply.join()

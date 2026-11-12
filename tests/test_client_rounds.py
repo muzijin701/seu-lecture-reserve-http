@@ -156,8 +156,8 @@ def test_captcha_task_rearms_without_a_publication_notification():
     calls = []
     def fetch(_):
         calls.append(1)
-        return None if len(calls) <= 3 else PreparedCaptcha('1234', 1000, 0, 0, None, False)
-    supply = CaptchaSupply(fetch, clock=lambda: 1000, max_age=270,
+        return None if len(calls) <= 3 else PreparedCaptcha('1234', 1000, 0, 0, None)
+    supply = CaptchaSupply(fetch, clock=lambda: 1000, refresh_interval=270,
                            on_update=None, on_exit=lambda: None)
     try:
         deadline = time.monotonic() + 1

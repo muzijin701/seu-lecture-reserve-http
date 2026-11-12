@@ -228,7 +228,7 @@ class Lecture:
         school_now = row.get(SCHOOL_NOW)
         school_opened = (isinstance(school_now, (int, float))
                          and float(school_now) >= opens_at)
-        opened = school_started or school_opened or now >= opens_at + 0.100
+        opened = school_started or school_opened or now >= opens_at + 0.090
         # Match the school frontend: only FBZT '-1' means cancelled; the listed booking
         # marker decides reserved; unknown publication values stay usable.
         if row.get('FBZT') == '-1':

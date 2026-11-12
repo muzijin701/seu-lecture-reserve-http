@@ -56,7 +56,6 @@ class PreparedCaptcha:
     seconds: float
     ocr_seconds: float
     connect_seconds: float | None
-    expired: bool
     source: str = 'fresh'
 
 
@@ -116,16 +115,16 @@ class CaptchaWorker:
 
 
 class CaptchaSupply:
-    """Maintain one unused code and refill it after expiry or a finished submission."""
+    """Own one unused code, rotating it on a timer or after a finished submission."""
 
     def __init__(self, fetch: Callable[[threading.Event], PreparedCaptcha | None], *,
-                 clock: Callable[[], float], max_age: float,
+                 clock: Callable[[], float], refresh_interval: float,
                  on_update: Callable[[], None] | None, on_exit: Callable[[], None]):
         self._condition = threading.Condition()
         self._code: PreparedCaptcha | None = None
         self._in_use = False
         self._stopped = threading.Event()
-        self._clock, self._max_age = clock, max_age
+        self._clock, self._refresh_interval = clock, refresh_interval
         self.error: Exception | None = None
         self.failed_since: float | None = None
         self.exhausted = False
@@ -139,8 +138,8 @@ class CaptchaSupply:
                             if self._in_use or self.exhausted:
                                 self._condition.wait()
                             elif self._code is not None:
-                                remaining = self._code.at + self._max_age - clock()
-                                if 0 < remaining <= self._max_age:
+                                remaining = self._code.at + self._refresh_interval - clock()
+                                if 0 < remaining <= self._refresh_interval:
                                     self._condition.wait(remaining)
                                 else:
                                     self._code = None
@@ -180,11 +179,7 @@ class CaptchaSupply:
 
     def peek(self) -> PreparedCaptcha | None:
         with self._condition:
-            code = self._code
-            if code is not None and 0 <= self._clock() - code.at < self._max_age:
-                return code
-            self._condition.notify()
-            return None
+            return self._code
 
     def request_refresh(self) -> None:
         with self._condition:
@@ -195,7 +190,7 @@ class CaptchaSupply:
 
     def take(self, code: PreparedCaptcha) -> bool:
         with self._condition:
-            if self._code is not code or not 0 <= self._clock() - code.at < self._max_age:
+            if self._code is not code:
                 return False
             self._code = None
             self._in_use = True

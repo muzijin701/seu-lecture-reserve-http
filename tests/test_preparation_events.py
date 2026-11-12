@@ -50,16 +50,19 @@ def test_head_prewarm_does_not_replace_the_last_business_response():
 def test_main_prewarm_retries_head_at_most_three_times_per_event(tmp_path, monkeypatch):
     class FailedWarm(School):
         heads = 0
+        budgets = []
 
         def request(self, method, url, **kwargs):
             if method == 'HEAD':
                 self.heads += 1
+                self.budgets.append(kwargs['timeout'])
                 raise requests.Timeout('constructed warm failure')
             return super().request(method, url, **kwargs)
 
     school = FailedWarm()
     result, _ = run_constructed_opening(school, tmp_path, monkeypatch, stop_after=12)
     assert result == 130 and school.heads == 3
+    assert school.budgets == [3, 3, 3]
     assert EVENT_ATTEMPTS == 3
 
 
@@ -108,7 +111,7 @@ def test_captcha_auth_failure_parks_without_reaching_the_main_thread():
         calls.append(1)
         raise AuthenticationExpired('business_authentication_expired')
 
-    supply = CaptchaSupply(fetch, clock=time.time, max_age=270,
+    supply = CaptchaSupply(fetch, clock=time.time, refresh_interval=270,
                            on_update=None, on_exit=lambda: None)
     try:
         wait_for(lambda: supply.exhausted or supply.error is not None)

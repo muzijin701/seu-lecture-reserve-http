@@ -15,12 +15,12 @@ from seu_reserve.state import Task
 
 
 @pytest.mark.parametrize(('offset','expected'),[
-    (-31,(10,10)),(-30,(2,2)),(-5,(2,2)),
-    (8.99,(2,2)),(9,(2,2)),(300,(10,10)),
+    (-31,10),(-30,3),(-9,3),(-5,3),
+    (8.99,3),(9,3),(300,10),
 ])
 def test_shared_read_policy_at_phase_boundaries(offset,expected):
     policy=app.read_policy([(1000,1300)],1000+offset)
-    assert (policy.timeout,policy.list_max_age)==expected
+    assert policy.timeout==expected
 
 
 def install_reader_sessions(monkeypatch, school, calls):
@@ -116,7 +116,7 @@ def test_phase_switch_keeps_both_reader_threads_and_changes_budgets(tmp_path, mo
     assert not thread.is_alive()
     for name in ('activities-reader','history-reader'):
         assert len({ident for _,role,ident,_ in calls if role==name})==1
-    assert {budget for _,name,_,budget in calls if name == 'activities-reader'} == {2, 10}
+    assert {budget for _,name,_,budget in calls if name == 'activities-reader'} == {3, 10}
     assert {budget for _,name,_,budget in calls if name == 'history-reader'} == {8}
     assert not school.submitted
 
@@ -220,7 +220,7 @@ def test_opening_alert_queues_immediately_after_its_failure_threshold(tmp_path,m
 
 
 @pytest.mark.parametrize('prewarm', [True, False])
-def test_fast_opening_notifies_history_for_login_and_t8(tmp_path,monkeypatch,prewarm):
+def test_fast_opening_notifies_history_for_login_and_t9(tmp_path,monkeypatch,prewarm):
     start=moment('2026-10-18 12:00:00').timestamp()
     now=[start+4]
     seed_opening_selection(tmp_path,start='2026-10-18T12:00:10+08:00')
@@ -246,7 +246,7 @@ def test_fast_opening_notifies_history_for_login_and_t8(tmp_path,monkeypatch,pre
     school=School();school.activities=[row]
     assert execute(school,tmp_path,clock=lambda:now[0],sleep=wait,background_poller=True,
         settings=app.Settings(state_dir=tmp_path,prewarm=prewarm,captcha_prefetch=False))==130
-    # The login baseline and the T-8 window are the only refresh events in this scan.
+    # The login baseline and the T-9 window are the only refresh events in this scan.
     assert len(notifications) == 2
     assert all(abs(value - (start + 4)) < .1 for value in notifications)
     assert not any(url.endswith('queryMyActivityList.do') for _,url,_ in school.requests)

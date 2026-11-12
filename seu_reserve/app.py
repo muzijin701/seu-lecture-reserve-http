@@ -56,7 +56,7 @@ SUBMIT_TIMEOUT = 8
 # Main-session setup budget; query owners use their independent read policy below.
 OPENING_QUERY_TIMEOUT = 6
 # Slow reads stay off the main thread without abandoning every response over half a second.
-OPENING_BACKGROUND_TIMEOUT = 2.0
+OPENING_BACKGROUND_TIMEOUT = 3.0
 HISTORY_TIMEOUT = 8.0
 HISTORY_LIST_REFRESH_AFTER = 0.5
 # A concurrent local reader can briefly block the Windows state replace; report such a transient
@@ -72,20 +72,17 @@ HEALTH_URGENT_PHASES = frozenset({'authentication', 'captcha', 'submitting',
                                   'manual_required', 'failed'})
 CAPTCHA_PREFETCH_TIMEOUT = 8.0
 # Fast opening covers a short symmetric window around the advertised time so every owner can warm
-# its own connection and the captcha owner can fetch a code with a wide validity margin. T-8 is
+# its own connection and the captcha owner can prepare a code. T-9 is
 # also one of the "my activities" refresh events.
-FAST_OPENING_LEAD_SECONDS = 8.0
-FAST_OPENING_TAIL_SECONDS = 8.0
-# The school accepts a captcha code for about five minutes (180 s accepted, 300 s rejected on
-# 2026-11-05). Keep a safety margin so a code is never submitted at the edge of its life.
-CAPTCHA_VALIDITY_SECONDS = 300.0
-CAPTCHA_VALIDITY_MARGIN_SECONDS = 30.0
-CAPTCHA_MAX_AGE = CAPTCHA_VALIDITY_SECONDS - CAPTCHA_VALIDITY_MARGIN_SECONDS
-# A used or expired code may be replaced by the captcha owner while the same opening is still in
+FAST_OPENING_LEAD_SECONDS = 9.0
+FAST_OPENING_TAIL_SECONDS = 9.0
+# The captcha owner rotates unused codes at this cadence; consumers never reject them by age.
+CAPTCHA_REFRESH_INTERVAL = 270.0
+# A used code or a scheduled rotation may be replaced by the captcha owner while the opening is in
 # its fast window. A fresh fetch on a candidate remains the fallback.
 CAPTCHA_PREFETCH_ATTEMPTS = EVENT_ATTEMPTS
 # Open the main session's connection once fast opening starts so submit can reuse it.
-MAIN_SESSION_WARM_TIMEOUT = 2.0
+MAIN_SESSION_WARM_TIMEOUT = 3.0
 # Local diagnostics are append-only and never deleted: an oversized log is renamed once at startup
 # so old evidence stays on disk while the active file restarts empty.
 DIAGNOSTICS_MAX_BYTES = 8 * 1024 * 1024
@@ -495,14 +492,13 @@ def opening_intervals(openings: list[tuple[float, float]], now: float) -> tuple[
 @dataclass(frozen=True)
 class ReadPolicy:
     timeout: float
-    list_max_age: float
 
 
 def read_policy(openings: list[tuple[float, float]], now: float) -> ReadPolicy:
     bounds = opening_intervals(openings, now)
     if bounds is None:
-        return ReadPolicy(10.0, 10.0)
-    return ReadPolicy(OPENING_BACKGROUND_TIMEOUT, OPENING_BACKGROUND_TIMEOUT)
+        return ReadPolicy(10.0)
+    return ReadPolicy(OPENING_BACKGROUND_TIMEOUT)
 
 
 def scan_delay(details: list[dict[str, Any]], now: float, elapsed: float,
@@ -593,6 +589,7 @@ def run(settings: Settings, *, session: Any = None,
     task: Task | None = None
     client = None
     activity_poller: ActivityPoller | None = None
+    activity_publication: tuple[ActivityPoller | None, int] | None = None
     poller_client: Client | None = None
     # Local time the last consumed list request started, for candidate data-age metrics.
     last_rows_started = 0.0
@@ -705,7 +702,7 @@ def run(settings: Settings, *, session: Any = None,
                 reason = type(exc).__name__
             http_status = getattr(exc, 'http_status', None)
             status = http_status if type(http_status) is int else None
-            reader_events.put(dict(reader=reader, message=reason, endpoint=endpoint,
+            reader_events.put(dict(reader=reader, at=clock(), message=reason, endpoint=endpoint,
                                    http_status=status,
                                    request_not_sent=bool(getattr(exc, 'request_not_sent', False))))
             diagnostic('reader_error', reader=reader, reason=reason, http_status=status)
@@ -722,6 +719,8 @@ def run(settings: Settings, *, session: Any = None,
             key: tuple[Any, ...] = (event.get('message'), event.get('http_status'),
                                     event.get('request_not_sent'))
             reader = str(event.get('reader', ''))
+            if reader == 'activities':
+                query_failed(float(event['at']))
             if reader_last_error.get(reader) == key:
                 continue
             reader_last_error[reader] = key
@@ -947,6 +946,9 @@ def run(settings: Settings, *, session: Any = None,
             task.save()
 
     def query_recovered() -> None:
+        # Consuming a retained result does not mean its owner's requests have recovered.
+        if 'activities' in reader_last_error:
+            return
         if task is not None and task.data.pop('query_failure_since', None) is not None:
             task.save()
         if 'query_failure' in announced or 'query_failure' in alerts:
@@ -1156,9 +1158,6 @@ def run(settings: Settings, *, session: Any = None,
                 raise RemoteError(invalid)
             return rows
 
-        def captcha_max_age() -> float:
-            return CAPTCHA_MAX_AGE
-
         def submission_timeout() -> float:
             return (SUBMIT_TIMEOUT if opening_intervals(
                 known_openings, clock()) is not None else 10.0)
@@ -1170,7 +1169,7 @@ def run(settings: Settings, *, session: Any = None,
                 poller.request_refresh()
 
         def note_opening_events(now: float) -> None:
-            """Entering the T-8 window is one "my activities" and captcha event per opening."""
+            """Entering the T-9 window is one "my activities" and captcha event per opening."""
             entering = {start for start, end in known_openings
                         if in_fast_opening(start, end, now)} - prewarmed_openings
             if not entering:
@@ -1233,7 +1232,7 @@ def run(settings: Settings, *, session: Any = None,
             update_reader_policy('activities', activity_poller)
 
         def sync_history_poller() -> None:
-            """Keep one history owner alive while authenticated (login/T-8/receipt events)."""
+            """Keep one history owner alive while authenticated (login/T-9/receipt events)."""
             nonlocal history_poller, history_client
             if not background_poller or check_only or not authenticated:
                 stop_history_poller()
@@ -1272,9 +1271,6 @@ def run(settings: Settings, *, session: Any = None,
         def query_interval() -> float:
             return scan_delay([], clock(), 0, SCAN_INTERVAL, known_openings)[0]
 
-        def list_snapshot_max_age() -> float:
-            return read_policy(known_openings, clock()).list_max_age
-
         def list_snapshot(*, for_scan: bool) -> tuple[Snapshot | None, int]:
             """The latest successful list snapshot; failures never publish an error snapshot."""
             poller = activity_poller
@@ -1291,8 +1287,8 @@ def run(settings: Settings, *, session: Any = None,
                         polled if type(polled) is int else version)
             return (result if isinstance(result, Snapshot) else None), version
 
-        def list_rows(*, after: float = 0.0) -> tuple[list[dict[str, Any]], float, str, float, float, float]:
-            """Consume a fresh owner snapshot; direct reads are an offline test adapter.
+        def list_rows() -> tuple[list[dict[str, Any]], float, str, float, float, float]:
+            """Consume the latest successful owner snapshot, regardless of its age.
 
             Returns ``(rows, query_seconds, source, snapshot_age, fetch_seconds, data_age)``:
             snapshot age counts from the poller response, fetch seconds is the query duration and
@@ -1300,18 +1296,16 @@ def run(settings: Settings, *, session: Any = None,
             """
             nonlocal last_rows_started, rows_snapshot_at
             poller = activity_poller
-            snapshot, _version = list_snapshot(for_scan=not after)
-            if (poller is not None and snapshot is not None
-                    and 0 <= clock() - snapshot.at <= list_snapshot_max_age()
-                    and (getattr(snapshot, 'started', 0.0) or snapshot.at) >= after):
-                reader_recovered('activities')
+            snapshot, version = list_snapshot(for_scan=True)
+            if poller is not None and snapshot is not None:
+                notice_activity_publication(version)
                 started = getattr(snapshot, 'started', 0.0) or snapshot.at
                 last_rows_started = started
                 rows_snapshot_at = snapshot.at
                 return (list(snapshot.rows), 0.0, 'poller', max(0.0, clock() - snapshot.at),
                         getattr(snapshot, 'seconds', 0.0) or 0.0, max(0.0, clock() - started))
             if background_poller:
-                # A time-driven reader has not published a usable snapshot yet; wait for its next
+                # A time-driven reader has not published a snapshot yet; wait for its next
                 # cycle instead of issuing a main-thread query or retrying inside this round.
                 raise QueryInFlight
             started = clock()
@@ -1321,15 +1315,21 @@ def run(settings: Settings, *, session: Any = None,
             rows_snapshot_at = clock()
             return rows, duration, 'query', 0.0, duration, duration
 
+        def notice_activity_publication(version: int) -> None:
+            nonlocal activity_publication
+            publication = (activity_poller, version)
+            if publication != activity_publication:
+                activity_publication = publication
+                reader_recovered('activities')
+
         def newer_poller_rows() -> tuple[
                 list[dict[str, Any]], str, float, float, float, float, float] | None:
-            """Newest fresh poller rows if they are newer than the rows already in hand."""
-            snapshot, _version = list_snapshot(for_scan=True)
+            """Use a newer published result when the owner has replaced the rows in hand."""
+            snapshot, version = list_snapshot(for_scan=True)
             if snapshot is None:
                 return None
+            notice_activity_publication(version)
             age = clock() - snapshot.at
-            if not (0 <= age <= list_snapshot_max_age()):
-                return None
             if snapshot.at <= rows_snapshot_at:
                 return None
             started = getattr(snapshot, 'started', 0.0) or snapshot.at
@@ -1337,7 +1337,7 @@ def run(settings: Settings, *, session: Any = None,
                     getattr(snapshot, 'seconds', 0.0) or 0.0,
                     max(0.0, clock() - started), snapshot.at, started)
 
-        # The captcha owner keeps a code with the school's measured validity. It uses its own
+        # The captcha owner rotates codes on its own schedule. It uses its own
         # session/connection pool, so fetching or refreshing a code never occupies the main
         # session that submits or checks a reservation.
         prefetched_code: str | None = None
@@ -1378,14 +1378,12 @@ def run(settings: Settings, *, session: Any = None,
                     recognize = load_recognizer()
                 recognizer = recognize
             read_code = recognizer
-            expires = timer() + budget
             captcha_owner = owner if owner is not None else captcha_session()
             def fetch() -> PreparedCaptcha:
-                available = expires - timer()
-                if available <= 0:
-                    return PreparedCaptcha('', clock(), 0.0, 0.0, None, True)
+                if budget <= 0:
+                    raise RemoteError('network_timeout')
                 saved_timeout = captcha_owner.timeout
-                captcha_owner.timeout = available
+                captcha_owner.timeout = budget
                 try:
                     started = clock()
                     binary = captcha_owner.captcha()
@@ -1396,9 +1394,10 @@ def run(settings: Settings, *, session: Any = None,
                         code = read_code(binary).strip()
                     except Exception:
                         raise RemoteError('ocr_failed') from None
+                    if not valid_captcha(code):
+                        raise RemoteError('ocr_invalid')
                     return PreparedCaptcha(code, fetched_at, seconds,
-                        max(0.0, clock() - ocr_started), captcha_owner.last_connect_seconds,
-                        timer() > expires)
+                        max(0.0, clock() - ocr_started), captcha_owner.last_connect_seconds)
                 finally:
                     captcha_owner.timeout = saved_timeout
             return fetch
@@ -1439,10 +1438,6 @@ def run(settings: Settings, *, session: Any = None,
                         except Exception:
                             raise RemoteError('ocr_failed') from None
                     result = captcha_fetch(CAPTCHA_PREFETCH_TIMEOUT, owner=owner, recognizer=recognizer)()
-                    if result.expired:
-                        raise RemoteError('network_timeout')
-                    if not valid_captcha(result.code):
-                        raise RemoteError('ocr_invalid')
                 except (AuthenticationExpired, AuthenticationRejected, BusinessRejected) as exc:
                     reader_failure('captcha')(exc)
                     raise
@@ -1466,7 +1461,7 @@ def run(settings: Settings, *, session: Any = None,
                 first = False
                 return result
 
-            captcha_supply = CaptchaSupply(fetch, clock=clock, max_age=CAPTCHA_MAX_AGE,
+            captcha_supply = CaptchaSupply(fetch, clock=clock, refresh_interval=CAPTCHA_REFRESH_INTERVAL,
                                            on_update=None,
                                            on_exit=functools.partial(close_session, owner.session))
 
@@ -1495,10 +1490,7 @@ def run(settings: Settings, *, session: Any = None,
             if not preparation.ready:
                 raise QueryInFlight
             completed, preparation = preparation, None
-            result = completed.result()
-            if result.expired or not 0 <= clock() - result.at <= captcha_max_age():
-                raise RemoteError('network_timeout')
-            return result
+            return completed.result()
 
         def collect_preparation(*, discard: bool = False) -> None:
             nonlocal preparation
@@ -1526,28 +1518,18 @@ def run(settings: Settings, *, session: Any = None,
             except Exception as exc:
                 diagnostic(failed_event, reason=type(exc).__name__, attempt=attempt)
 
-        def accept_preparation(result: PreparedCaptcha, opening_at: float) -> bool:
+        def accept_preparation(result: PreparedCaptcha, opening_at: float) -> None:
             nonlocal prefetched_code, prefetched_at, prefetched_seconds, prefetched_ocr_seconds
             nonlocal prefetched_used
-            if result.expired:
-                diagnostic('captcha_prefetch_failed', reason='deadline_expired')
-            elif not valid_captcha(result.code):
-                diagnostic('captcha_prefetch_invalid')
-            elif not 0 <= clock() - result.at <= CAPTCHA_MAX_AGE:
-                diagnostic('captcha_prefetch_stale', age_seconds=round(clock() - result.at, 3))
-            else:
-                prefetched_code, prefetched_at = result.code, result.at
-                prefetched_used = False
-                prefetched_seconds, prefetched_ocr_seconds = result.seconds, result.ocr_seconds
-                diagnostic('captcha_prefetched', seconds=round(result.seconds, 3),
-                    ocr_seconds=round(result.ocr_seconds, 3), lead_seconds=round(opening_at-result.at, 3),
-                    connect_seconds=round(result.connect_seconds, 3) if result.connect_seconds is not None else None)
-                return True
-            return False
+            prefetched_code, prefetched_at = result.code, result.at
+            prefetched_used = False
+            prefetched_seconds, prefetched_ocr_seconds = result.seconds, result.ocr_seconds
+            diagnostic('captcha_prefetched', seconds=round(result.seconds, 3),
+                ocr_seconds=round(result.ocr_seconds, 3), lead_seconds=round(opening_at-result.at, 3),
+                connect_seconds=round(result.connect_seconds, 3) if result.connect_seconds is not None else None)
 
-        def captcha_ready(now: float) -> bool:
-            return (prefetched_code is not None and not prefetched_used
-                    and 0.0 <= now - prefetched_at <= CAPTCHA_MAX_AGE)
+        def captcha_ready() -> bool:
+            return prefetched_code is not None and not prefetched_used
 
         def prepare_opening(start: float | None) -> float | None:
             """Fetch a captcha when fast opening starts; return a wake time when still ahead.
@@ -1568,7 +1550,7 @@ def run(settings: Settings, *, session: Any = None,
                 return wake
             if not (fast_start <= now < start):
                 return wake
-            if captcha_ready(now):
+            if captcha_ready():
                 return wake
             if not settings.captcha_prefetch:
                 return wake
@@ -1826,12 +1808,7 @@ def run(settings: Settings, *, session: Any = None,
                         start_captcha_supply()
                 prefetch_ready = False
                 if prefetched_code is not None and not prefetched_used:
-                    age = clock() - prefetched_at
-                    if 0.0 <= age <= CAPTCHA_MAX_AGE:
-                        prefetch_ready = True
-                    else:
-                        diagnostic('captcha_prefetch_stale', age_seconds=round(age, 3))
-                        prefetched_code = None
+                    prefetch_ready = True
                 if candidates:
                     lecture = candidates[0]
                     supply = captcha_supply
@@ -1850,7 +1827,7 @@ def run(settings: Settings, *, session: Any = None,
                         captcha_source = result.source
                     elif prefetch_ready and prefetched_code is not None:
                         result = PreparedCaptcha(prefetched_code, prefetched_at,
-                            prefetched_seconds, prefetched_ocr_seconds, None, False, 'prefetch')
+                            prefetched_seconds, prefetched_ocr_seconds, None, 'prefetch')
                         prefetched_used = True
                         prefetched_code = None
                         captcha_source = 'prefetch'
@@ -1861,13 +1838,6 @@ def run(settings: Settings, *, session: Any = None,
                             step_failed(clock())
                             raise
                     code = result.code
-                    if not valid_captcha(code):
-                        step_failed(clock())
-                        diagnostic('ocr_invalid', wid=lecture.wid, attempt=1)
-                        if supply is not None:
-                            # Release the taken code so the owner can fetch a usable one.
-                            supply.used()
-                        raise QueryInFlight
                     if captcha_source == 'prefetch':
                         attempt_prefetch_age = clock() - result.at
                     task.data['activity'] = lecture.wid

@@ -27,6 +27,7 @@
 | [ADR-0016](adr/0016-school-compatible-automatic-client.md) | 提交回执确认、管理台形态、状态版本 3 |
 | [ADR-0017](adr/0017-main-prewarm-and-authentication-signal.md) | HEAD 预热、三次预算和认证恢复职责 |
 | [ADR-0018](adr/0018-opening-gate-and-reservation-signals.md) | 开放门槛与“是否预约”判断对齐学校前端 |
+| [ADR-0019](adr/0019-input-ownership-without-age-expiry.md) | 输入结果由所有者刷新，主线程不按年龄淘汰 |
 
 ## 历史实战
 

@@ -147,7 +147,7 @@ def test_existing_reservation_marker_tolerates_non_string_values(tmp_path):
     assert school.submitted == []
 
 
-def test_school_time_can_open_before_host_t_plus_100ms(tmp_path):
+def test_school_time_can_open_before_host_fallback(tmp_path):
     school = ActivitySchool()
     school.activities = [activity(SFKSYY=0)]
     school.server_now = '2029-12-31 19:00:00'
@@ -208,8 +208,8 @@ def test_native_school_started_flag_gates_availability(signal, expected):
     row = activity(SFKSYY=signal)
     assert Lecture.read(row, now=OPEN - 0.001).availability == expected
     assert Lecture.read(row, now=OPEN).availability == expected
-    assert Lecture.read(row, now=OPEN + 0.099).availability == expected
-    assert Lecture.read(row, now=OPEN + 0.100).availability == 'candidate'
+    assert Lecture.read(row, now=OPEN + 0.089).availability == expected
+    assert Lecture.read(row, now=OPEN + 0.090).availability == 'candidate'
     assert Lecture.read(row, now=CLOSE + 0.001).availability == 'reservation_ended'
 
 
