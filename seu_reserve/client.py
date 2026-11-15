@@ -173,11 +173,19 @@ def _resolve_within(host: str, port: int, deadline: float) -> tuple[Any, ...]:
 
     def worker() -> None:
         try:
-            result = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            result = list(socket.getaddrinfo(
+                host, port, 0, socket.SOCK_STREAM, 0, socket.AI_ADDRCONFIG))
+            if not any(entry[0] == socket.AF_INET for entry in result):
+                try:
+                    result = list(socket.getaddrinfo(
+                        host, port, socket.AF_INET, socket.SOCK_STREAM)) + result
+                except OSError:
+                    pass
+            result.sort(key=lambda entry: 0 if entry[0] == socket.AF_INET else 1)
             resolved.extend(result)
             # The caller may already have timed out; the resolver still publishes its result so
             # the next request can reuse it instead of hitting the same slow DNS again.
-            _store_dns_cache(host, port, generation, list(result))
+            _store_dns_cache(host, port, generation, result)
         except BaseException as exc:  # re-raised on the requesting thread if it is still waiting
             failures.append(exc)
         finally:
@@ -274,7 +282,7 @@ class _BoundedDNSConnection:
                             f'(connect timeout={self.timeout})') from None
         except OSError as exc:
             raise NewConnectionError(
-                connection, f'Failed to establish a new connection: {exc}') from None
+                connection, f'Failed to establish a new connection: {exc}') from exc
         # urllib3's normal create_connection fires this audit event; the bounded replacement
         # bypasses it, so keep the same observable behaviour for audit hooks.
         sys.audit('http.client.connect', self, self.host, self.port)

@@ -352,6 +352,53 @@ def test_dns_result_is_cached_after_the_requesting_call_times_out(monkeypatch):
     assert elapsed < 0.1
 
 
+def test_dns_resolution_prefers_ipv4_and_falls_back_when_unspec_returns_only_ipv6(monkeypatch):
+    """Unroutable IPv6-only unspec results must still fall back to IPv4 and try IPv4 first."""
+    ipv4 = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 443))
+    ipv6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('::1', 443, 0, 0))
+    fallback_host = 'dns-ipv6-only-fallback.invalid'
+    dual_host = 'dns-ipv4-first.invalid'
+    calls = []
+
+    def fake_resolve(name, port, family=0, socktype=0, proto=0, flags=0):
+        calls.append((name, family, flags))
+        if name == fallback_host:
+            return [ipv6] if family == 0 else [ipv4]
+        return [ipv6, ipv4]
+
+    monkeypatch.setattr(socket, 'getaddrinfo', fake_resolve)
+    client_module._drop_dns_cache(fallback_host, 443)
+    client_module._drop_dns_cache(dual_host, 443)
+    try:
+        fallback_addresses = client_module._resolve_within(fallback_host, 443, time.monotonic() + 1)
+        cached_addresses = client_module._resolve_within(fallback_host, 443, time.monotonic() + 1)
+        dual_addresses = client_module._resolve_within(dual_host, 443, time.monotonic() + 1)
+    finally:
+        client_module._drop_dns_cache(fallback_host, 443)
+        client_module._drop_dns_cache(dual_host, 443)
+    assert fallback_addresses == (ipv4, ipv6)
+    assert cached_addresses == (ipv4, ipv6)
+    assert dual_addresses == (ipv4, ipv6)
+    assert calls == [
+        (fallback_host, 0, socket.AI_ADDRCONFIG),
+        (fallback_host, socket.AF_INET, 0),
+        (dual_host, 0, socket.AI_ADDRCONFIG),
+    ]
+
+
+def test_bounded_dns_connection_preserves_oserror_cause(monkeypatch):
+    cause = OSError(101, 'Network is unreachable')
+
+    def fail(*_args, **_kwargs):
+        raise cause
+
+    monkeypatch.setattr(client_module, '_bounded_create_connection', fail)
+    connection = client_module._DeadlineHTTPSConnection('unreachable.invalid', 443, timeout=5)
+    with pytest.raises(client_module.NewConnectionError) as error:
+        connection._new_conn()
+    assert error.value.__cause__ is cause
+
+
 def test_dns_resolver_slot_limit_fails_fast(monkeypatch):
     monkeypatch.setattr(client_module, '_DNS_RESOLVER_SLOTS', threading.BoundedSemaphore(0))
 
