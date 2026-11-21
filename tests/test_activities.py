@@ -37,7 +37,7 @@ def test_native_open_activity_is_submitted_then_confirmed_by_activity_id(tmp_pat
     assert execute(school, tmp_path, clock=lambda: OPEN, notify=events.append) == 130
     assert school.submitted == ['native']
     submits = [kwargs for method, url, kwargs in school.requests if url.endswith('addReservation.do')]
-    assert submits and submits[0]['timeout'] == 8
+    assert submits and submits[0]['timeout'] == 10
     assert events == []
     assert 'event=reservation_succeeded' in (tmp_path / 'events.log').read_text()
     saved = json.loads((tmp_path / 'task.json').read_text())
@@ -254,7 +254,7 @@ def test_opening_network_failure_retries_at_fast_cadence_without_counting(tmp_pa
     def stop(seconds):
         waits.append(seconds)
         raise KeyboardInterrupt
-    assert execute(flaky, tmp_path, clock=lambda: OPEN - 30, sleep=stop) == 130
+    assert execute(flaky, tmp_path, clock=lambda: OPEN + 15, sleep=stop) == 130
     assert len(waits) == 1 and .5 <= waits[0] <= 1.5
     assert json.loads((tmp_path / 'task.json').read_text())['health']['failure_count'] == 0
 

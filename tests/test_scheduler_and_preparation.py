@@ -9,7 +9,7 @@ import seu_reserve.app as app
 import pytest
 import requests
 from seu_reserve.model import SHANGHAI
-from test_app import School, diagnostics_rows, execute, lecture, native_activity
+from test_app import School, diagnostics_rows, execute, lecture, native_activity, seed_opening_selection
 from test_unified_workers import install_reader_sessions
 
 
@@ -181,3 +181,39 @@ def test_first_history_failure_does_not_block_opening_preparation(tmp_path, monk
         stopped.set()
         runner.join(4)
     assert results == [130]
+
+
+def test_main_keepalive_keeps_its_deadline_without_a_history_snapshot(tmp_path, monkeypatch):
+    opening = datetime(2026, 10, 18, 12, tzinfo=SHANGHAI)
+    seed_opening_selection(tmp_path, start=opening.isoformat())
+    start = opening.timestamp()
+    now = [start - 92.0]
+    school = School()
+    school.activities = [native_activity(opens='2026-10-18 12:00:00',
+                                         closes='2026-10-18 13:00:00', SFKSYY=0)]
+    main_heads = []
+    original_business = app.Client.business
+
+    def track_main_heads(client, endpoint, *, method='POST', **kwargs):
+        if client.request_role == 'main' and method == 'HEAD':
+            main_heads.append(round(now[0] - start, 3))
+        return original_business(client, endpoint, method=method, **kwargs)
+
+    def fail_history(session, method, url, **kwargs):
+        if method == 'POST' and url.endswith('queryMyActivityList.do'):
+            raise requests.Timeout('history request timed out')
+        return school.request(method, url, **kwargs)
+
+    def advance(seconds):
+        now[0] += seconds
+        time.sleep(.005)
+
+    monkeypatch.setattr(app.Client, 'business', track_main_heads)
+    monkeypatch.setattr(requests.Session, 'request', fail_history)
+    monkeypatch.setattr(app.random, 'uniform', lambda low, high: 5.3 if high == 6 else (low + high) / 2)
+    assert app.run(app.Settings(state_dir=tmp_path),
+                   environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+                   clock=lambda: now[0], sleep=advance, recognize=lambda _: '1234',
+                   stop=lambda: now[0] >= start - 9.5) == 130
+    assert has_event(tmp_path, 'reader_error') and not has_event(tmp_path, 'history_refreshed')
+    assert main_heads == [-92.0, -62.0, -32.0, -10.0]

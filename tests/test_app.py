@@ -1288,7 +1288,7 @@ def test_fast_opening_warms_the_submission_session_and_prefetches_once(tmp_path,
     lines = diagnostics_rows(tmp_path)
     warmed = [line for line in lines if line['event'] == 'main_session_warmed']
     assert len(warmed) == 1
-    assert warmed[0]['at'] - start == pytest.approx(-9.0, abs=.2)
+    assert warmed[0]['at'] - start == pytest.approx(-10.0, abs=.2)
     prefetch = next(line for line in lines if line['event'] == 'captcha_prefetch_started')
     history = next(line for line in lines if line['event'] == 'prewarm_history_requested')
     assert lines.index(history) < lines.index(prefetch) < lines.index(warmed[0])
@@ -1315,10 +1315,10 @@ def test_captcha_prefetch_starts_at_fast_opening_and_keeps_its_budget(tmp_path, 
     lines = diagnostics_rows(tmp_path)
     started = [line for line in lines if line['event'] == 'captcha_prefetch_started']
     assert len(started) == 1 and started[0]['attempt'] == 1
-    assert started[0]['lead_seconds'] == pytest.approx(9.0, abs=0.2)
-    assert timeouts and timeouts[0] == pytest.approx(8.0)
+    assert started[0]['lead_seconds'] == pytest.approx(10.0, abs=0.2)
+    assert timeouts and timeouts[0] == pytest.approx(10.0)
     prefetched = [line for line in lines if line['event'] == 'captcha_prefetched']
-    assert prefetched and prefetched[0]['lead_seconds'] == pytest.approx(9.0, abs=0.3)
+    assert prefetched and prefetched[0]['lead_seconds'] == pytest.approx(10.0, abs=0.3)
     submitted = [line for line in lines if line['event'] == 'submission_started']
     assert submitted and submitted[0]['captcha_source'] == 'prefetch'
     assert school.submitted == ['one']
@@ -1521,17 +1521,18 @@ def test_phase_change_does_not_add_a_history_query(tmp_path, monkeypatch):
     CountingHistory.refreshes = 0
     CountingHistory.starts = 0
     school = School()
-    start = moment('2026-10-18 12:00:00').timestamp()
-    # The opening phase begins 30 s before the reservation start, i.e. at 12:00:05.
-    school.activities = [native_activity(opens='2026-10-18 12:00:35',
-                                         closes='2030-01-01 09:00:00', SFKSYY=0)]
+    start = moment('2026-10-18 12:04:58').timestamp()
+    # The normal phase resumes 5 min after the reservation start, i.e. at 12:05:00 (slow -> normal).
+    school.activities = [{**native_activity(opens='2026-10-18 12:00:00',
+                                            closes='2030-01-01 09:00:00', SFKSYY=0),
+                          'YYRS': '10', 'HDZRS': '10'}]
     FakePoller.next_rows = school.activities
     now, waits = [start], []
 
     def stop(seconds):
         waits.append(seconds)
         now[0] += max(seconds, 0.0)
-        if len(waits) >= 6:
+        if now[0] > start + 5 or len(waits) >= 10:
             raise KeyboardInterrupt
 
     FakePoller.on_timeout = stop
@@ -1542,8 +1543,8 @@ def test_phase_change_does_not_add_a_history_query(tmp_path, monkeypatch):
                                          captcha_prefetch=False)) == 130
     finally:
         FakePoller.on_timeout = None
-    assert now[0] > start + 5
-    # Authentication is the only baseline refresh event here.
+    assert now[0] > start + 2
+    # Authentication is the only baseline refresh event here (slow -> normal adds none).
     assert CountingHistory.refreshes == 1
 
 
@@ -1643,19 +1644,20 @@ def test_scan_delay_uses_random_phases_and_wakes_at_each_boundary(monkeypatch):
                     reservation_start='2030-01-01T10:00:00+08:00',
                     reservation_end='2030-01-01T12:00:00+08:00')]
     assert scan_delay(details, start - 100, 0, 5) == (6, False)
-    assert scan_delay(details, start - 31, 0.2, 5) == (1, False)
-    assert scan_delay(details, start - 30, 0, 5) == (1.5, True)
-    assert scan_delay(details, start - 9.02, 0, 5)[0] == pytest.approx(.02, abs=1e-6)
-    assert scan_delay(details, start - 9, 0, 5) == (.10, True)
+    assert scan_delay(details, start - 31, 0.2, 5) == (5.8, False)
+    assert scan_delay(details, start - 30, 0, 5) == (6, False)
+    assert scan_delay(details, start - 10.02, 0, 5)[0] == pytest.approx(.02, abs=1e-6)
+    assert scan_delay(details, start - 10, 0, 5) == (.10, True)
     assert scan_delay(details, start, 0.4, 5) == (0, True)
-    assert scan_delay(details, start + 8.98, 0, 5)[0] == pytest.approx(.02, abs=1e-6)
-    assert scan_delay(details, start + 9, 0, 5) == (1.5, True)
+    assert scan_delay(details, start + 9.98, 0, 5)[0] == pytest.approx(.02, abs=1e-6)
+    assert scan_delay(details, start + 10, 0, 5) == (1.5, True)
     assert scan_delay(details, start + 100, .4, 5) == (1.1, True)
     assert scan_delay(details, start + 299.8, 0, 5)[0] == pytest.approx(.2, abs=1e-6)
     assert scan_delay(details, start + 300, 0, 5) == (6, False)
     assert scan_delay([], start, 0, 5) == (6, False)
     known = [(start, start + 600)]
-    assert scan_delay([], start - 30, 0, 5, known) == (1.5, True)
+    assert scan_delay([], start - 10, 0, 5, known) == (.10, True)
+    assert scan_delay([], start + 10, 0, 5, known) == (1.5, True)
     assert scan_delay([], start + 300, 0, 5, known) == (6, False)
 
 

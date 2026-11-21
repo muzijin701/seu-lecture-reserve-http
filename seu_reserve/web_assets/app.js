@@ -1,5 +1,23 @@
 'use strict';
 
+if (typeof Promise.withResolvers !== 'function') {
+  Promise.withResolvers = function () {
+    let resolve, reject;
+    const promise = new this((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+}
+if (typeof Array.prototype.toReversed !== 'function') {
+  Array.prototype.toReversed = function () { return Array.from(this).reverse(); };
+}
+if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout !== 'function') {
+  AbortSignal.timeout = function (ms) {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException('TimeoutError', 'TimeoutError')), ms);
+    return controller.signal;
+  };
+}
+
 /* 管理台单页：左侧账号侧栏 + 主区固定网格（状态栏、配置、运行记录、活动、我的活动、接口响应）。
    全部区域随选中账号一起刷新；接口响应的展开状态跨 2 秒刷新保持。 */
 const $ = id => document.getElementById(id);
@@ -27,7 +45,7 @@ const availabilityLabels = {
 const reservationLabels = { reserved: '已预约', cancelled: '已取消', violation: '违约', unknown: '状态待确认' };
 
 const runKindLabels = { task: '任务', auth: '认证', submission: '提交', request_error: '请求错误', notice: '提示' };
-const runKindClasses = { task: 'task', auth: 'auth', submission: 'submission', request_error: 'error', notice: 'notice' };
+const runKindClasses = { task: 'task', auth: 'auth', request_error: 'error', notice: 'notice' };
 const outcomeLabels = {
   success: '成功', ok: '成功', accepted: '学校已接受', started: '已启动', sent: '已发送',
   reported_success: '学校确认成功', submitted: '已提交', rejected: '未成功',
@@ -87,6 +105,7 @@ let challengeBusy = false;
 let challengeGrace = { id: '', until: 0 };
 
 const sectionCache = { runlog: null, responses: null, activities: null, mine: null };
+const accountCards = new Map();
 
 function node(tag, className, text) {
   const el = document.createElement(tag);
@@ -159,16 +178,22 @@ function toast(text) {
 function confirmChoice(message) {
   if (confirmResolve) return Promise.resolve(false);
   $('confirm-message').textContent = message;
+  $('confirm-dialog').returnValue = '';
   $('confirm-dialog').showModal();
-  return new Promise(resolve => { confirmResolve = resolve; });
+  const { promise, resolve } = Promise.withResolvers();
+  confirmResolve = resolve;
+  return promise;
 }
 $('confirm-accept').addEventListener('click', () => $('confirm-dialog').close('yes'));
 $('confirm-cancel').addEventListener('click', () => $('confirm-dialog').close('no'));
 $('confirm-dialog').addEventListener('cancel', () => { $('confirm-dialog').returnValue = 'no'; });
 $('confirm-dialog').addEventListener('close', () => {
+  const dialog = $('confirm-dialog');
+  const accepted = dialog.returnValue === 'yes';
+  dialog.returnValue = '';
   const resolve = confirmResolve;
   confirmResolve = null;
-  resolve?.($('confirm-dialog').returnValue === 'yes');
+  resolve?.(accepted);
 });
 
 /* ---------- HTTP ---------- */
@@ -180,19 +205,38 @@ function requestFailed(message, code, status) {
   return error;
 }
 
+function apiTimeoutMs(path, method) {
+  if (method === 'GET') return 8000;
+  if (path.endsWith('/test-mail')) return 30000;
+  if (method === 'DELETE' || method === 'PUT' || path.endsWith('/stop')) return 70000;
+  return 15000;
+}
+
 async function api(path, method = 'GET', data) {
   const headers = method === 'GET' ? {} : { 'Content-Type': 'application/json', 'X-CSRF-Token': admin?.csrf ?? '' };
+  const signal = AbortSignal.timeout(apiTimeoutMs(path, method));
   let response;
   try {
     response = await fetch('/api/' + path, {
-      method, headers, cache: 'no-store', body: method === 'GET' ? undefined : JSON.stringify(data ?? {}),
+      method, headers, cache: 'no-store',
+      signal,
+      body: method === 'GET' ? undefined : JSON.stringify(data ?? {}),
     });
   } catch {
     throw requestFailed('网络连接中断，请稍后重试。', 'network_failed', 0);
   }
-  const body = await response.json().catch(() => ({ detail: 'request_failed' }));
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    if (response.ok) throw requestFailed('网络连接中断，请稍后重试。', 'network_failed', 0);
+    body = { detail: 'request_failed' };
+  }
   if (!response.ok) {
-    if (response.status === 401 && path !== 'login') showLogin(errors.authentication_required);
+    // Account polling checks its request version before applying authentication failures.
+    if (response.status === 401 && path !== 'login' && !(path === 'accounts' && method === 'GET')) {
+      showLogin(errors.authentication_required);
+    }
     const detail = typeof body?.detail === 'string' ? body.detail : '';
     const message = errors[detail] || (detail.startsWith('mail_')
       ? '邮件发送失败，请检查配置或网络。'
@@ -262,15 +306,15 @@ async function selectAccount(identifier) {
   challengeGrace = { id: '', until: 0 };
   render();
 }
+$('add-account').addEventListener('click', () => selectAccount(null));
 
 /* ---------- 渲染 ---------- */
 
 function render() {
-  const focus = document.activeElement?.dataset?.account;
   $('total-count').textContent = records.length;
   $('running-count').textContent = records.filter(account => account.running).length;
   $('attention-count').textContent = records.filter(attention).length;
-  renderAccounts(focus);
+  renderAccounts();
   renderRuntime();
   renderRunLog();
   renderResponses();
@@ -280,36 +324,75 @@ function render() {
   syncChallenge();
 }
 
-function renderAccounts(focus) {
+function createAccountCard(id) {
+  const button = node('button', 'account-card');
+  button.type = 'button';
+  button.dataset.account = id;
+  button.addEventListener('click', () => selectAccount(id));
+
+  const avatar = node('span', 'account-avatar');
+  avatar.setAttribute('aria-hidden', 'true');
+  const badge = node('span', 'badge');
+  const top = node('span', 'card-top');
+  top.append(avatar, badge);
+
+  const check = node('span', 'card-check', '✓');
+  check.setAttribute('aria-hidden', 'true');
+  const name = node('span');
+  const title = node('span', 'card-name');
+  title.append(check, name);
+  const identity = node('span', 'identity');
+  const progress = node('strong');
+  const bottom = node('span', 'card-bottom');
+  bottom.append(progress, document.createTextNode('/ 8 已预约'));
+  button.append(top, title, identity, bottom);
+
+  const view = { button, avatar, badge, name, check, identity, progress };
+  accountCards.set(id, view);
+  return view;
+}
+
+function renderAccounts() {
   const grid = $('account-grid');
-  grid.replaceChildren();
-  records.forEach(account => {
+  const add = $('add-account');
+  const focused = document.activeElement;
+  const hadFocus = focused?.parentElement === grid;
+  const ids = new Set(records.map(account => account.id));
+  for (const [id, view] of accountCards) {
+    if (!ids.has(id)) {
+      view.button.remove();
+      accountCards.delete(id);
+    }
+  }
+
+  let next = grid.firstElementChild;
+  for (const account of records) {
+    const { button, avatar, badge, name, check, identity, progress } =
+      accountCards.get(account.id) ?? createAccountCard(account.id);
     const isSelected = !creating && account.id === selected;
-    const card = node('button', 'glass account-card' + (isSelected ? ' selected' : ''));
-    card.type = 'button';
-    card.dataset.account = account.id;
-    card.setAttribute('aria-pressed', String(isSelected));
-    const top = node('div', 'card-top');
-    top.append(node('span', 'account-avatar', account.name.slice(0, 1)));
-    top.append(node('span', 'badge ' + (attention(account) ? 'attention' : account.running ? 'running' : ''), phase(account)));
-    const reserved = total(account.health?.progress?.reserved);
-    const bottom = node('div', 'card-bottom');
-    const count = node('span');
-    count.append(node('strong', '', reserved ?? '—'), document.createTextNode('/ 8 已预约'));
-    bottom.append(count, node('span', 'card-arrow', '↗'));
-    card.append(top, node('p', 'card-name', account.name),
-      node('p', 'identity', '账号 · 尾号 ' + account.username.slice(-4)), bottom);
-    card.addEventListener('click', () => selectAccount(account.id));
-    grid.append(card);
-  });
-  const add = node('button', 'glass account-card add-card' + (creating ? ' selected' : ''));
-  add.type = 'button';
-  add.dataset.account = 'new';
-  add.setAttribute('aria-label', '新增账号');
-  add.append(node('span', 'add-symbol', '＋'), node('strong', '', '新增账号'), node('small', '', '配置后由你启动预约'));
-  add.addEventListener('click', () => selectAccount(null));
-  grid.append(add);
-  if (focus) grid.querySelector(`[data-account="${focus}"]`)?.focus({ preventScroll: true });
+    button.setAttribute('aria-pressed', String(isSelected));
+    check.hidden = !isSelected;
+    avatar.textContent = account.name.slice(0, 1);
+    badge.className = 'badge ' + (attention(account) ? 'attention' : account.running ? 'running' : '');
+    badge.textContent = phase(account);
+    name.textContent = account.name;
+    identity.textContent = '账号 · 尾号 ' + account.username.slice(-4);
+    progress.textContent = total(account.health?.progress?.reserved) ?? '—';
+
+    if (button !== next) {
+      if (button.parentElement === grid && typeof grid.moveBefore === 'function') {
+        grid.moveBefore(button, next);
+      } else {
+        grid.insertBefore(button, next);
+      }
+    }
+    next = button.nextElementSibling;
+  }
+  add.setAttribute('aria-pressed', String(creating));
+  if (hadFocus && document.activeElement !== focused) {
+    const target = focused.isConnected ? focused : accountCards.get(selected)?.button ?? add;
+    target.focus();
+  }
 }
 
 function renderRuntime() {
@@ -321,6 +404,7 @@ function renderRuntime() {
   $('detail-state').textContent = account ? phase(account) : '等待配置';
   $('detail-state').className = 'badge ' + (account && attention(account) ? 'attention' : account?.running ? 'running' : '');
   $('runtime-detail').hidden = !account;
+  $('area-shortcuts').hidden = !account;
 
   const reserved = account ? total(progress?.reserved) : null;
   $('completed-count').textContent = reserved ?? '—';
@@ -391,7 +475,7 @@ function renderRunLog() {
   if (sectionCache.runlog === signature) return;
   sectionCache.runlog = signature;
   $('run-log').replaceChildren();
-  entries.slice().reverse().forEach(entry => $('run-log').append(runLogItem(entry)));
+  entries.toReversed().forEach(entry => $('run-log').append(runLogItem(entry)));
 }
 
 function runLogItem(entry) {
@@ -399,7 +483,8 @@ function runLogItem(entry) {
   const top = node('div', 'run-top');
   top.append(node('time', 'run-time', timestamp(entry.at)));
   const kind = entry.kind ?? '';
-  top.append(node('span', 'run-kind ' + (runKindClasses[kind] ?? ''), runKindLabels[kind] ?? kind ?? '事件'));
+  const style = kind === 'submission' && entry.outcome === 'success' ? 'success' : runKindClasses[kind] ?? '';
+  top.append(node('span', 'run-kind ' + style, runKindLabels[kind] ?? kind ?? '事件'));
   item.append(top);
   if (typeof entry.message === 'string' && entry.message) item.append(node('p', 'run-message', entry.message));
   const meta = node('p', 'run-meta');
@@ -435,7 +520,7 @@ function responseSlot(endpoint) {
   slot.append(missing);
   $('school-responses').append(slot);
   view = {
-    slot, missing, details: null, meta: null, body: null, image: null,
+    slot, missing, details: null, meta: null, body: null, code: null, image: null,
     reply: null, signature: '', pending: false,
   };
   responseViews.set(endpoint, view);
@@ -443,11 +528,11 @@ function responseSlot(endpoint) {
 }
 
 function fillResponseBody(view) {
-  if (!view.reply || !view.body) return;
+  if (!view.reply || !view.code) return;
   try {
-    view.body.textContent = JSON.stringify(view.reply.body, null, 2);
+    view.code.textContent = JSON.stringify(view.reply.body, null, 2);
   } catch {
-    view.body.textContent = '响应体无法显示。';
+    view.code.textContent = '响应体无法显示。';
   }
   view.pending = false;
 }
@@ -463,8 +548,14 @@ function responseDetails(view, endpoint) {
   const image = node('img', 'captcha-preview');
   image.alt = '预约验证码图片';
   image.width = 120;
+  image.height = 44;
   image.hidden = true;
   const body = node('pre', 'response-body');
+  body.tabIndex = 0;
+  body.setAttribute('role', 'region');
+  body.setAttribute('aria-label', `${ENDPOINT_LABELS[endpoint]} JSON 响应`);
+  const code = node('code');
+  body.append(code);
   details.append(summary, meta, image, body);
   details.addEventListener('toggle', () => {
     if (details.open && view.pending) fillResponseBody(view);
@@ -473,6 +564,7 @@ function responseDetails(view, endpoint) {
   view.meta = meta;
   view.image = image;
   view.body = body;
+  view.code = code;
   view.pending = false;
   view.slot.replaceChildren(details);
   return details;
@@ -487,6 +579,7 @@ function updateResponse(endpoint, reply) {
     view.meta = null;
     view.image = null;
     view.body = null;
+    view.code = null;
     view.reply = null;
     view.signature = '';
     view.pending = false;
@@ -585,7 +678,7 @@ function findDataUrl(value, depth = 0) {
 
 function activityCard(row) {
   const status = availabilityLabels[row.availability] ?? '状态未知';
-  const card = node('article', 'activity-card' + (row.availability === 'candidate' ? ' candidate' : ''));
+  const card = node('article', 'activity-card');
   const head = node('div', 'activity-card-head');
   head.append(node('h3', 'activity-title', row.title || '未提供标题'));
   head.append(node('span', 'status-tag ' + statusClass(row.availability), status));
@@ -595,7 +688,6 @@ function activityCard(row) {
   tags.append(node('span', 'tag', category(row.category)));
   tags.append(node('span', 'tag', row.online === true ? '线上' : row.online === false ? '线下' : '方式未知'));
   if (row.reserved === true || row.availability === 'already_reserved') tags.append(node('span', 'tag reserved', '本人已约'));
-  if (row.availability === 'candidate') tags.append(node('span', 'tag candidate', '可预约'));
   card.append(tags);
 
   card.append(metaRow('活动时间', `${timestamp(row.start)} — ${timestamp(row.end)}`));
@@ -659,7 +751,7 @@ function renderActivities() {
 
 function reservationCard(row) {
   const status = row.status ?? 'unknown';
-  const card = node('article', 'activity-card' + (status === 'reserved' ? ' reserved-row' : ''));
+  const card = node('article', 'activity-card');
   const head = node('div', 'activity-card-head');
   head.append(node('h3', 'activity-title', row.title || '未提供标题'));
   head.append(node('span', 'status-tag ' + reservationStatusClass(status), reservationLabels[status] ?? status));
@@ -855,6 +947,8 @@ function resetWorkspace() {
   if ($('challenge-dialog').open) closeChallengeDialog();
   if ($('confirm-dialog').open) $('confirm-dialog').close('no');
   records = [];
+  for (const { button } of accountCards.values()) button.remove();
+  accountCards.clear();
   selected = null;
   creating = false;
   dirty = false;
@@ -886,18 +980,30 @@ async function refresh() {
   const version = ++refreshVersion;
   try {
     const data = await api('accounts');
+    if (!Array.isArray(data)) throw requestFailed('请求未完成，请稍后重试。', 'request_failed', 0);
     if (version !== refreshVersion || !admin) return;
-    records = Array.isArray(data) ? data : [];
+    records = data;
     if (!creating && !dirty && !records.some(account => account.id === selected)) {
       selected = records[0]?.id ?? null;
       creating = !records.length;
     }
     render();
-    $('connection-status').textContent = records.some(account => account.supervisor_healthy === false)
+    const unhealthy = records.some(account => account.supervisor_healthy === false);
+    const statusEl = $('connection-status');
+    if (unhealthy) statusEl.setAttribute('role', 'status');
+    else statusEl.removeAttribute('role');
+    statusEl.textContent = unhealthy
       ? '管理器异常，请检查服务器后重启服务'
       : '状态更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  } catch {
-    $('connection-status').textContent = '连接暂时中断，正在重试';
+  } catch (error) {
+    if (version !== refreshVersion || !admin) return;
+    if (error.status === 401) {
+      showLogin(errors.authentication_required);
+      return;
+    }
+    const statusEl = $('connection-status');
+    statusEl.setAttribute('role', 'status');
+    statusEl.textContent = '连接暂时中断，正在重试';
   }
   if (admin && version === refreshVersion) refreshTimer = setTimeout(refresh, 2000);
 }
@@ -913,7 +1019,9 @@ async function enter(session) {
   $('dashboard').hidden = false;
   $('user-tools').hidden = false;
   await refresh();
-  window.scrollTo({ top: 0 });
+  const target = $(location.hash.slice(1));
+  if (target?.classList.contains('area-target')) target.scrollIntoView();
+  else window.scrollTo({ top: 0 });
 }
 
 $('login-form').addEventListener('submit', async event => {

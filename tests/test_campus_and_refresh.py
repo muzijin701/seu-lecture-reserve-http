@@ -39,7 +39,7 @@ def test_slower_phase_keeps_scheduled_snapshots_without_extra_queries(tmp_path, 
             now[0] += seconds
             return
         poller = FakePoller.instances[-1]
-        for offset, expected in [(-30, 1.5), (-5, .1), (9, 1.5), (300, 6)]:
+        for offset, expected in [(-30, 6), (-10, .1), (-5, .1), (10, 1.5), (300, 6)]:
             now[0] = start + offset
             assert poller.interval() == expected
         raise KeyboardInterrupt
@@ -248,14 +248,14 @@ def test_new_background_history_replaces_a_still_cached_history(tmp_path, monkey
     for key, value in dict(rows=[], error=None, retry_after=0.0,
                            server_directed=False, seconds=0.0, events=[]).items():
         monkeypatch.setattr(FakeHistoryPoller, key, value)
-    now = [moment('2026-10-18 12:00:00').timestamp()]
+    now = [moment('2026-10-18 11:59:59').timestamp()]
     waits = []
 
     def advance(seconds):
         waits.append(seconds)
         if len(waits) > 1:
             raise KeyboardInterrupt
-        now[0] += 12
+        now[0] += 13
         FakeHistoryPoller.rows = [lecture('external')]
 
     monkeypatch.setattr(FakePoller, 'on_timeout', advance)

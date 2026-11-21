@@ -9,7 +9,7 @@
 | 安装并启动管理台 | [项目首页](../README.md#安装与启动) |
 | 添加账号、完成短信认证、停止或恢复任务 | [Web 操作与部署](web.md#账号操作) |
 | 使用 CLI、修改配置、设置邮箱、处理报错 | [使用指南](usage.md) |
-| 程序何时查询、怎样预热、失败后如何恢复 | [预约查询策略](thread-query-strategy.md) |
+| 程序何时查询、怎样保活与预热、失败后如何恢复 | [预约查询策略](thread-query-strategy.md) |
 | 哪些活动会被预约、如何计数和检查冲突 | [业务规则](requirements.md) |
 | Linux 常驻、备份和升级 | [部署指南](web.md#systemd-常驻) |
 | 当前已验证什么、哪些还没验证 | [验证状态](acceptance/2026-11-05-prep-history-goal.md) |
@@ -28,6 +28,7 @@
 | [ADR-0017](adr/0017-main-prewarm-and-authentication-signal.md) | HEAD 预热、三次预算和认证恢复职责 |
 | [ADR-0018](adr/0018-opening-gate-and-reservation-signals.md) | 开放门槛与“是否预约”判断对齐学校前端 |
 | [ADR-0019](adr/0019-input-ownership-without-age-expiry.md) | 输入结果由所有者刷新，主线程不按年龄淘汰 |
+| [ADR-0020](adr/0020-head-keepalive-and-ten-second-budgets.md) | 开放前分线程 HEAD 保活、三阶段与统一十秒预算 |
 
 ## 历史实战
 
@@ -40,7 +41,12 @@
 | [11 月 4 日](acceptance/2026-11-04-live-opening.md) | 双账号取图／查询失败，均未提交 |
 | [11 月 5 日](acceptance/2026-11-05-live-opening.md) | 双实例一成一败；验证码有效期和跨客户端会话探针 |
 | [11 月 8 日](acceptance/2026-11-08-live-opening.md) | 双账号线上场均成功；SFKSYY 实测晚于开放；2 Mbps 带宽与提交连接复用 |
-| [11 月 15 日（汇总）](acceptance/2026-11-05-prep-history-goal.md#当前结论) | 双账号各连约两场线上课成功（4/4）；验证 T−9 秒准备、9 秒连接复用、T+90 毫秒兜底与 0.51 秒补码 |
+| [11 月 11 日](acceptance/server-opening-runs.md#2026-11-11) | 四笔一成，另有验证码拒绝、列表超时及已满回执 |
+| [11 月 15 日](acceptance/server-opening-runs.md#2026-11-15) | 双账号各连约两场，四笔首发成功，均复用连接 |
+| [11 月 16 日](acceptance/server-opening-runs.md#2026-11-16) | `5e4c82e` 双账号同场首发成功 |
+| [11 月 19 日](acceptance/server-opening-runs.md#2026-11-19) | `5e4c82e` 双账号预热超时，唯一一次提交未发出 |
+
+[11 月 21 日只读对照](acceptance/server-opening-runs.md#2026-11-21-只读对照)记录两版在原服务器直连学校的复测。
 
 旧版重试次数、待确认核对和限流等待不代表当前行为。旧宣传素材见[素材说明](promo/usage.md)。
 

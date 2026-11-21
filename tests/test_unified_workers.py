@@ -14,13 +14,13 @@ import requests
 from seu_reserve.state import Task
 
 
-@pytest.mark.parametrize(('offset','expected'),[
-    (-31,10),(-30,3),(-9,3),(-5,3),
-    (8.99,3),(9,3),(300,10),
+@pytest.mark.parametrize(('offset','phase','expected'),[
+    (-31,'normal',10),(-30,'normal',10),(-10.01,'normal',10),(-10,'fast',10),(-5,'fast',10),
+    (9.99,'fast',10),(10,'slow',10),(299.99,'slow',10),(300,'normal',10),
 ])
-def test_shared_read_policy_at_phase_boundaries(offset,expected):
+def test_shared_read_policy_at_phase_boundaries(offset,phase,expected):
     policy=app.read_policy([(1000,1300)],1000+offset)
-    assert policy.timeout==expected
+    assert (policy.phase, policy.timeout) == (phase, expected)
 
 
 def install_reader_sessions(monkeypatch, school, calls):
@@ -79,7 +79,7 @@ def test_normal_readers_book_and_mail_does_not_block_scanning(tmp_path, monkeypa
     assert school.submitted == ['one']
     assert send_threads == ['mail-sender']
     assert {name for _,name,_,_ in calls} == {'activities-reader','history-reader'}
-    assert all(budget == (8 if name == 'history-reader' else 10) for _,name,_,budget in calls)
+    assert all(budget == 10 for _,name,_,budget in calls)
     state = json.loads((tmp_path/'task.json').read_text())
     assert state['status'] != 'pending'
     assert set(writers) == {'task-owner'}
@@ -116,8 +116,8 @@ def test_phase_switch_keeps_both_reader_threads_and_changes_budgets(tmp_path, mo
     assert not thread.is_alive()
     for name in ('activities-reader','history-reader'):
         assert len({ident for _,role,ident,_ in calls if role==name})==1
-    assert {budget for _,name,_,budget in calls if name == 'activities-reader'} == {3, 10}
-    assert {budget for _,name,_,budget in calls if name == 'history-reader'} == {8}
+    assert {budget for _,name,_,budget in calls if name == 'activities-reader'} == {10}
+    assert {budget for _,name,_,budget in calls if name == 'history-reader'} == {10}
     assert not school.submitted
 
 

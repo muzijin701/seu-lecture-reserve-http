@@ -125,7 +125,7 @@ def test_authenticated_meta_and_public_login_view(web):
     assert_hardened(page)
     assert 'id="dashboard" hidden' in page.text
     assert 'login-view' in page.text and 'admin-name' in page.text
-    assert '<nav' not in page.text and '每一场讲座' not in page.text
+    assert '每一场讲座' not in page.text
     assert 'name="titles"' not in page.text and 'name="trust_device"' not in page.text
     assert 'set-cookie' not in page.headers
     assert client.get('/api/login').status_code == 405
@@ -145,6 +145,12 @@ def test_page_has_fixed_areas_and_the_sms_challenge_modal(web):
                    'id="activity-list"', 'id="my-activity-list"', '只读区域',
                    'id="responses-updated"', 'sidebar', 'status-bar'):
         assert marker in page
+    # Narrow-screen shortcuts stay within the existing dashboard and target focusable headings.
+    assert page.count('<nav ') == 1
+    assert 'id="area-shortcuts" class="area-shortcuts" aria-label="区域直达" hidden' in page
+    for heading in ('runlog-title', 'activities-title', 'mine-title', 'responses-title'):
+        assert f'href="#{heading}"' in page
+        assert f'id="{heading}" class="area-target" tabindex="-1"' in page
     # The removed decorative heading must not come back.
     assert 'ADMIN WORKSPACE' not in page and '管控台' not in page
     # Activities and "my activities" are read-only: no booking/cancel controls exist.

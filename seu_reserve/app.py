@@ -14,7 +14,7 @@ from getpass import getpass
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock
-from typing import Any
+from typing import Any, Literal
 
 import requests
 
@@ -50,14 +50,13 @@ class QueryInFlight(Exception):
     """A required reader snapshot is not ready; wait without recording a query failure."""
 
 
-# After the candidate appears, a slow successful submission must not be aborted by the fast list
-# timeout; captcha and submit keep a longer budget while the list stays fast.
-SUBMIT_TIMEOUT = 8
-# Main-session setup budget; query owners use their independent read policy below.
-OPENING_QUERY_TIMEOUT = 6
-# Slow reads stay off the main thread without abandoning every response over half a second.
-OPENING_BACKGROUND_TIMEOUT = 3.0
-HISTORY_TIMEOUT = 8.0
+REQUEST_TIMEOUT = 10.0
+SUBMIT_TIMEOUT = REQUEST_TIMEOUT
+OPENING_QUERY_TIMEOUT = REQUEST_TIMEOUT
+OPENING_BACKGROUND_TIMEOUT = REQUEST_TIMEOUT
+HISTORY_TIMEOUT = REQUEST_TIMEOUT
+KEEPALIVE_INTERVAL = 30.0
+KEEPALIVE_STOP_LEAD_SECONDS = 30.0
 HISTORY_LIST_REFRESH_AFTER = 0.5
 # A concurrent local reader can briefly block the Windows state replace; report such a transient
 # health-save failure at most once a minute instead of on every scan.
@@ -70,19 +69,19 @@ HEALTH_WRITE_INTERVAL = 1.0
 # phases, so the coalesced wait-boundary flush alone would hide them for seconds).
 HEALTH_URGENT_PHASES = frozenset({'authentication', 'captcha', 'submitting',
                                   'manual_required', 'failed'})
-CAPTCHA_PREFETCH_TIMEOUT = 8.0
+CAPTCHA_PREFETCH_TIMEOUT = REQUEST_TIMEOUT
 # Fast opening covers a short symmetric window around the advertised time so every owner can warm
-# its own connection and the captcha owner can prepare a code. T-9 is
+# its own connection and the captcha owner can prepare a code. T-10 is
 # also one of the "my activities" refresh events.
-FAST_OPENING_LEAD_SECONDS = 9.0
-FAST_OPENING_TAIL_SECONDS = 9.0
+FAST_OPENING_LEAD_SECONDS = 10.0
+FAST_OPENING_TAIL_SECONDS = 10.0
 # The captcha owner rotates unused codes at this cadence; consumers never reject them by age.
-CAPTCHA_REFRESH_INTERVAL = 270.0
+CAPTCHA_REFRESH_INTERVAL = 30.0
 # A used code or a scheduled rotation may be replaced by the captcha owner while the opening is in
 # its fast window. A fresh fetch on a candidate remains the fallback.
 CAPTCHA_PREFETCH_ATTEMPTS = EVENT_ATTEMPTS
 # Open the main session's connection once fast opening starts so submit can reuse it.
-MAIN_SESSION_WARM_TIMEOUT = 3.0
+MAIN_SESSION_WARM_TIMEOUT = REQUEST_TIMEOUT
 # Local diagnostics are append-only and never deleted: an oversized log is renamed once at startup
 # so old evidence stays on disk while the active file restarts empty.
 DIAGNOSTICS_MAX_BYTES = 8 * 1024 * 1024
@@ -95,14 +94,17 @@ REQUEST_FAILED_DIAG_INTERVAL = 5.0
 def new_history_poller(query: Callable[[], list[dict[str, Any]]], *,
                        interval: float | Callable[[], float | None] | None, clock: Callable[[], float],
                        on_exit: Callable[[], None] | None = None,
-                       on_error: Callable[[BaseException], None] | None = None) -> ActivityPoller:
+                       on_error: Callable[[BaseException], None] | None = None,
+                       keepalive: Callable[[], None] | None = None,
+                       keepalive_interval: float | Callable[[], float | None] | None = None) -> ActivityPoller:
     """Build the event-driven "my activities" owner (injectable for offline tests).
 
-    There is no periodic schedule: each refresh event retries immediately, up to three attempts
-    inside the poller; when they are used up the owner waits for the next event.
+    Data refreshes are event-driven (up to three attempts per event); an optional HEAD keepalive
+    runs on a timer before T-30s to keep the session's connection reusable.
     """
     return ActivityPoller(query, interval=interval, clock=clock, on_exit=on_exit,
-                          on_error=on_error, name='history-reader')
+                          on_error=on_error, keepalive=keepalive,
+                          keepalive_interval=keepalive_interval, name='history-reader')
 
 
 def terminal_prompt(label: str) -> str:
@@ -484,21 +486,26 @@ def in_fast_opening(start: float, end: float, now: float) -> bool:
 def opening_intervals(openings: list[tuple[float, float]], now: float) -> tuple[float, float] | None:
     if any(in_fast_opening(start, end, now) for start, end in openings):
         return 0.05, 0.10
-    if any(start - 30 <= now < min(end, start + 300) for start, end in openings):
+    if any(start + FAST_OPENING_TAIL_SECONDS <= now < min(end, start + 300) for start, end in openings):
         return 0.5, 1.5
     return None
 
 
+ReservationPhase = Literal['normal', 'fast', 'slow']
+
+
 @dataclass(frozen=True)
 class ReadPolicy:
-    timeout: float
+    timeout: float = REQUEST_TIMEOUT
+    phase: ReservationPhase = 'normal'
 
 
 def read_policy(openings: list[tuple[float, float]], now: float) -> ReadPolicy:
-    bounds = opening_intervals(openings, now)
-    if bounds is None:
-        return ReadPolicy(10.0)
-    return ReadPolicy(OPENING_BACKGROUND_TIMEOUT)
+    if any(in_fast_opening(start, end, now) for start, end in openings):
+        return ReadPolicy(REQUEST_TIMEOUT, 'fast')
+    if any(start + FAST_OPENING_TAIL_SECONDS <= now < min(end, start + 300) for start, end in openings):
+        return ReadPolicy(REQUEST_TIMEOUT, 'slow')
+    return ReadPolicy(REQUEST_TIMEOUT, 'normal')
 
 
 def scan_delay(details: list[dict[str, Any]], now: float, elapsed: float,
@@ -510,7 +517,7 @@ def scan_delay(details: list[dict[str, Any]], now: float, elapsed: float,
     # wait on top of the time it already spent.
     delay = max(0, target - elapsed)
     boundaries = [boundary - now for start, end in openings
-                  for boundary in (start - 30, start - FAST_OPENING_LEAD_SECONDS,
+                  for boundary in (start - FAST_OPENING_LEAD_SECONDS,
                                    min(start + FAST_OPENING_TAIL_SECONDS, end), min(end, start + 300))
                   if boundary > now]
     return min([delay, *boundaries]), bounds is not None
@@ -598,6 +605,8 @@ def run(settings: Settings, *, session: Any = None,
     # The history owner has its own session; the main loop only consumes its results.
     history_poller: ActivityPoller | None = None
     history_client: Client | None = None
+    main_keepalive_started: float | None = None
+    pending_prefetch_opening: float | None = None
     prewarmed_openings: set[float] = set()
     main_warmed_openings: set[float] = set()
     # request_failed repeats are throttled per safe key: last write time and suppressed count.
@@ -716,9 +725,12 @@ def run(settings: Settings, *, session: Any = None,
                 event = reader_events.get_nowait()
             except Empty:
                 return
+            reader = str(event.get('reader', ''))
+            if event.get('recovered'):
+                reader_last_error.pop(reader, None)
+                continue
             key: tuple[Any, ...] = (event.get('message'), event.get('http_status'),
                                     event.get('request_not_sent'))
-            reader = str(event.get('reader', ''))
             if reader == 'activities':
                 query_failed(float(event['at']))
             if reader_last_error.get(reader) == key:
@@ -1057,7 +1069,9 @@ def run(settings: Settings, *, session: Any = None,
     def remember_reservations(rows: list[dict[str, Any]], at: float) -> None:
         publish_my_activities(rows, at)
 
-    def pause_for_update(seconds: float) -> None:
+    def pause_for_update(seconds: float, *, wake_at: float | None = None) -> None:
+        if wake_at is not None:
+            seconds = min(seconds, max(0.0, wake_at - clock()))
         pause(seconds)
 
     def reader_wait_seconds() -> float:
@@ -1072,6 +1086,10 @@ def run(settings: Settings, *, session: Any = None,
     def reader_recovered(reader: str) -> None:
         # A recovered reader may report the same failure reason again later; log it once more then.
         reader_last_error.pop(reader, None)
+
+    def reader_recovered_async(reader: str) -> None:
+        # Background threads queue recovery in FIFO order with errors; main thread applies it.
+        reader_events.put(dict(reader=reader, recovered=True))
 
     try:
         if not check_only:
@@ -1140,7 +1158,41 @@ def run(settings: Settings, *, session: Any = None,
         candidates_seen = False
 
         def next_opening(now: float) -> float | None:
-            return min((start for start, _ in known_openings if start > now), default=None)
+            openings = known_openings
+            return min((start for start, _ in openings if start > now), default=None)
+
+        def has_active_candidate() -> bool:
+            targets = known_targets
+            return candidates_seen or any(
+                item.get('reason') == 'candidate' for item in targets.values())
+
+        def keepalive_active(now: float) -> bool:
+            openings = known_openings
+            if has_active_candidate() or opening_intervals(openings, now) is not None:
+                return False
+            start = min((s for s, _ in openings if s > now), default=None)
+            return start is not None and now < start - KEEPALIVE_STOP_LEAD_SECONDS
+
+        def captcha_mode() -> str:
+            if has_active_candidate():
+                return 'active'
+            now = clock()
+            openings = known_openings
+            prewarmed = prewarmed_openings
+            if any((in_fast_opening(start, end, now)
+                    and ((settings.captcha_prefetch and start in prewarmed) or now >= start))
+                   or (start + FAST_OPENING_TAIL_SECONDS <= now < min(end, start + 300))
+                   for start, end in openings):
+                return 'active'
+            start = min((s for s, _ in openings if s > now), default=None)
+            if start is None:
+                return 'idle'
+            if now < start - KEEPALIVE_STOP_LEAD_SECONDS:
+                return 'keepalive'
+            return 'pre_fast_quiet'
+
+        def history_keepalive_interval() -> float | None:
+            return KEEPALIVE_INTERVAL if keepalive_active(clock()) else None
 
         def background_client(reader: str) -> Client:
             clone = client.clone_readonly()
@@ -1148,19 +1200,34 @@ def run(settings: Settings, *, session: Any = None,
             return clone
 
         def background_read(reader: str, clone: Client) -> list[dict[str, Any]]:
+            clone.timeout = REQUEST_TIMEOUT
             if reader == 'activities':
-                clone.timeout = read_policy(known_openings, clock()).timeout
                 return clone.activities()
-            clone.timeout = HISTORY_TIMEOUT
             rows = clone.mine()
             invalid = background_history_usable(rows, clock())
             if invalid is not None:
                 raise RemoteError(invalid)
             return rows
 
+        def history_keepalive(clone: Client) -> None:
+            clone.timeout = REQUEST_TIMEOUT
+            started = clock()
+            try:
+                clone.business('queryMyActivityList.do', method='HEAD')
+            except (AuthenticationExpired, AuthenticationRejected):
+                raise
+            except RemoteError as exc:
+                diagnostic('history_session_keepalive_failed', reason=str(exc),
+                           seconds=round(max(0.0, clock() - started), 3))
+                raise
+            else:
+                reader_recovered_async('history')
+                diagnostic('history_session_kept_alive',
+                           seconds=round(max(0.0, clock() - started), 3),
+                           connect_seconds=clone.last_connect_seconds)
+
         def submission_timeout() -> float:
-            return (SUBMIT_TIMEOUT if opening_intervals(
-                known_openings, clock()) is not None else 10.0)
+            return REQUEST_TIMEOUT
 
         def trigger_history_refresh() -> None:
             """A confirmed receipt is a "my activities" refresh event; never wait for it."""
@@ -1169,13 +1236,27 @@ def run(settings: Settings, *, session: Any = None,
                 poller.request_refresh()
 
         def note_opening_events(now: float) -> None:
-            """Entering the T-9 window is one "my activities" and captcha event per opening."""
+            """Entering the T-10 window is one "my activities" and captcha event per opening."""
+            nonlocal pending_prefetch_opening
             entering = {start for start, end in known_openings
                         if in_fast_opening(start, end, now)} - prewarmed_openings
             if not entering:
                 return
+            opening_at = min(entering)
+            if managed_captcha and settings.captcha_prefetch:
+                pending_prefetch_opening = opening_at
+                if captcha_supply is None:
+                    prewarmed_openings.update(entering)
+                    start_captcha_supply(opening_at)
+                else:
+                    diagnostic('captcha_prefetch_started', attempt=1,
+                               lead_seconds=round(opening_at - clock(), 3))
+            # Arm forced refresh (and withdraw any old code) before exposing prewarmed_openings
+            # to the background worker so it never observes the window without the refresh event.
+            captcha_event('opening_window', force=True)
             prewarmed_openings.update(entering)
-            captcha_event('opening_window')
+            if captcha_supply is not None:
+                captcha_supply.reschedule()
             poller = history_poller
             if poller is not None and poller.running:
                 poller.request_refresh()
@@ -1256,7 +1337,9 @@ def run(settings: Settings, *, session: Any = None,
                                                 interval=None,
                                                 clock=clock,
                                                 on_exit=functools.partial(close_session, session),
-                                                on_error=reader_failure('history'))
+                                                on_error=reader_failure('history'),
+                                                keepalive=functools.partial(history_keepalive, history_client),
+                                                keepalive_interval=history_keepalive_interval)
             history_poller.start()
             reader_last_error.pop('history', None)
 
@@ -1265,8 +1348,15 @@ def run(settings: Settings, *, session: Any = None,
             old = reader_policies.get(reader)
             reader_policies[reader] = policy
             reschedule = getattr(poller, 'reschedule', None)
-            if reader == 'activities' and old is not None and old != policy and reschedule is not None:
-                reschedule()
+            if reader == 'activities' and old is not None and old != policy:
+                if reschedule is not None:
+                    reschedule()
+                if history_poller is not None:
+                    hist_reschedule = getattr(history_poller, 'reschedule', None)
+                    if callable(hist_reschedule):
+                        hist_reschedule()
+                if captcha_supply is not None:
+                    captcha_supply.reschedule()
 
         def query_interval() -> float:
             return scan_delay([], clock(), 0, SCAN_INTERVAL, known_openings)[0]
@@ -1396,8 +1486,9 @@ def run(settings: Settings, *, session: Any = None,
                         raise RemoteError('ocr_failed') from None
                     if not valid_captcha(code):
                         raise RemoteError('ocr_invalid')
-                    return PreparedCaptcha(code, fetched_at, seconds,
-                        max(0.0, clock() - ocr_started), captcha_owner.last_connect_seconds)
+                    ready_at = clock()
+                    return PreparedCaptcha(code, ready_at, seconds,
+                        max(0.0, ready_at - ocr_started), captcha_owner.last_connect_seconds)
                 finally:
                     captcha_owner.timeout = saved_timeout
             return fetch
@@ -1409,13 +1500,17 @@ def run(settings: Settings, *, session: Any = None,
                 retired_captcha_supplies.append(captcha_supply)
                 captcha_supply = None
 
-        def captcha_event(event: str) -> None:
+        def captcha_event(event: str, *, force: bool = False) -> None:
             """Record one captcha supply event; an exhausted supply is retried only on one."""
             diagnostic('captcha_event', trigger=event)
             if captcha_supply is not None:
-                captcha_supply.request_refresh()
+                if force:
+                    captcha_supply.request_refresh(force=True)
+                else:
+                    captcha_supply.request_refresh()
+                    captcha_supply.reschedule()
 
-        def start_captcha_supply(opening_at: float | None = None) -> None:
+        def start_captcha_supply(opening_at: float | None = None, *, prefetch: bool = False) -> None:
             nonlocal captcha_supply
             if captcha_supply is not None:
                 return
@@ -1427,8 +1522,31 @@ def run(settings: Settings, *, session: Any = None,
                 diagnostic('captcha_prefetch_started', attempt=1,
                            lead_seconds=round(opening_at - clock(), 3))
 
+            def keepalive(stopped: Event) -> None:
+                if stopped.is_set():
+                    return
+                owner.timeout = REQUEST_TIMEOUT
+                started = clock()
+                try:
+                    # Keep the shared ehall.seu.edu.cn connection pool alive without hitting
+                    # vcode.do, because HEAD vcode.do overwrites the server-side session captcha.
+                    owner.business('queryActivityList.do', method='HEAD')
+                except (AuthenticationExpired, AuthenticationRejected) as exc:
+                    reader_failure('captcha')(exc)
+                    raise
+                except RemoteError as exc:
+                    diagnostic('captcha_session_keepalive_failed', reason=str(exc),
+                               seconds=round(max(0.0, clock() - started), 3))
+                    reader_failure('captcha')(exc)
+                    raise
+                else:
+                    reader_recovered_async('captcha')
+                    diagnostic('captcha_session_kept_alive',
+                               seconds=round(max(0.0, clock() - started), 3),
+                               connect_seconds=owner.last_connect_seconds)
+
             def fetch(stopped: Event) -> PreparedCaptcha | None:
-                nonlocal recognizer, first, failure
+                nonlocal recognizer, first, failure, pending_prefetch_opening
                 if stopped.is_set():
                     return None
                 try:
@@ -1448,22 +1566,32 @@ def run(settings: Settings, *, session: Any = None,
                         reader_failure('captcha')(exc)
                     return None
                 failure = None
-                if first and opening_at is not None:
-                    diagnostic('captcha_prefetched', seconds=round(result.seconds, 3),
+                reader_recovered_async('captcha')
+                target_opening = pending_prefetch_opening if pending_prefetch_opening is not None else (
+                    opening_at if first else None)
+                if target_opening is not None and result.at < target_opening:
+                    pending_prefetch_opening = None
+                    diagnostic('captcha_prefetched',
+                               seconds=round(result.seconds, 3),
                                ocr_seconds=round(result.ocr_seconds, 3),
-                               lead_seconds=round(opening_at - result.at, 3),
+                               lead_seconds=round(target_opening - result.at, 3),
                                connect_seconds=result.connect_seconds)
                     result = replace(result, source='prefetch')
-                elif not first:
-                    diagnostic('captcha_refilled', seconds=round(result.seconds, 3),
-                               ocr_seconds=round(result.ocr_seconds, 3),
-                               connect_seconds=result.connect_seconds)
+                else:
+                    if target_opening is not None and result.at >= target_opening:
+                        pending_prefetch_opening = None
+                    if not first:
+                        diagnostic('captcha_refilled', seconds=round(result.seconds, 3),
+                                   ocr_seconds=round(result.ocr_seconds, 3),
+                                   connect_seconds=result.connect_seconds)
                 first = False
                 return result
 
             captcha_supply = CaptchaSupply(fetch, clock=clock, refresh_interval=CAPTCHA_REFRESH_INTERVAL,
                                            on_update=None,
-                                           on_exit=functools.partial(close_session, owner.session))
+                                           on_exit=functools.partial(close_session, owner.session),
+                                           mode=captcha_mode, keepalive=keepalive,
+                                           keepalive_interval=KEEPALIVE_INTERVAL)
 
         def valid_captcha(code: str) -> bool:
             return bool(code) and code.isascii() and code.isalnum() and len(code) <= 16
@@ -1536,14 +1664,15 @@ def run(settings: Settings, *, session: Any = None,
 
             The local cache keeps an unused code for the next candidate.
             """
-            nonlocal prefetch_opening
+            nonlocal prefetch_opening, pending_prefetch_opening
             if start is None:
                 return None
             now = clock()
             fast_start = start - FAST_OPENING_LEAD_SECONDS
             wake = fast_start if now < fast_start else None
             if managed_captcha:
-                if settings.captcha_prefetch and fast_start <= now < start:
+                if settings.captcha_prefetch and fast_start <= now < start and captcha_supply is None:
+                    pending_prefetch_opening = start
                     start_captcha_supply(start)
                 return wake if settings.captcha_prefetch and captcha_supply is None else None
             if preparation is not None:
@@ -1583,11 +1712,41 @@ def run(settings: Settings, *, session: Any = None,
                                attempt=attempt)
             return wake
 
+        def keep_main_alive() -> None:
+            """Periodic HEAD keepalive on the main session before T-30s (time-driven, 1 attempt)."""
+            nonlocal main_keepalive_started
+            if not settings.prewarm or not background_poller or (preparation is not None and captcha_client is None):
+                return
+            started = clock()
+            if not keepalive_active(started):
+                return
+            if main_keepalive_started is not None and started - main_keepalive_started < KEEPALIVE_INTERVAL:
+                return
+            main_keepalive_started = started
+            saved_timeout = client.timeout
+            client.timeout = REQUEST_TIMEOUT
+            try:
+                client.business('queryActivityList.do', method='HEAD')
+            except (AuthenticationExpired, AuthenticationRejected):
+                raise
+            except RemoteError as exc:
+                if str(exc) == 'unexpected_origin':
+                    raise
+                diagnostic('main_session_keepalive_failed', reason=str(exc),
+                           seconds=round(max(0.0, clock() - started), 3))
+            else:
+                diagnostic('main_session_kept_alive',
+                           seconds=round(max(0.0, clock() - started), 3),
+                           connect_seconds=client.last_connect_seconds)
+            finally:
+                client.timeout = saved_timeout
+
         def warm_main_session(start: float) -> None:
             """One HEAD preparation event, bounded by three attempts and the opening time."""
             saved_timeout = client.timeout
             try:
                 for attempt in range(1, EVENT_ATTEMPTS + 1):
+                    note_opening_events(clock())
                     budget = min(MAIN_SESSION_WARM_TIMEOUT, start - clock())
                     if budget <= 0:
                         return
@@ -1598,6 +1757,8 @@ def run(settings: Settings, *, session: Any = None,
                     except (AuthenticationExpired, AuthenticationRejected):
                         raise
                     except RemoteError as exc:
+                        if str(exc) == 'unexpected_origin':
+                            raise
                         diagnostic('main_session_warm_failed', reason=str(exc), attempt=attempt,
                                    seconds=round(max(0.0, clock() - started), 3))
                     else:
@@ -1605,14 +1766,26 @@ def run(settings: Settings, *, session: Any = None,
                                    seconds=round(max(0.0, clock() - started), 3),
                                    connect_seconds=client.last_connect_seconds)
                         return
+                    finally:
+                        note_opening_events(clock())
             finally:
                 client.timeout = saved_timeout
 
         def schedule_opening() -> float | None:
-            start = next_opening(clock())
+            keep_main_alive()
+            now = clock()
+            note_opening_events(now)
+            start = next_opening(now)
             wake = prepare_opening(start)
             if (settings.prewarm and background_poller and start is not None
-                    and start - FAST_OPENING_LEAD_SECONDS <= clock() < start
+                    and main_keepalive_started is not None
+                    and keepalive_active(now)):
+                next_keepalive = main_keepalive_started + KEEPALIVE_INTERVAL
+                if next_keepalive < start - KEEPALIVE_STOP_LEAD_SECONDS:
+                    wake = next_keepalive if wake is None else min(wake, next_keepalive)
+            if (settings.prewarm and background_poller and start is not None
+                    and start - FAST_OPENING_LEAD_SECONDS <= now < start
+                    and start in prewarmed_openings
                     and start not in main_warmed_openings
                     and (preparation is None or captcha_client is not None)):
                 main_warmed_openings.add(start)
@@ -1621,12 +1794,15 @@ def run(settings: Settings, *, session: Any = None,
 
         def invalidate_authentication() -> None:
             nonlocal authenticated, history, mine_at, prefetched_code, prefetched_used, candidates_seen
+            nonlocal main_keepalive_started, pending_prefetch_opening
             authenticated = False
             history = None
             mine_at = 0.0
             prefetched_code = None
             prefetched_used = False
             candidates_seen = False
+            main_keepalive_started = None
+            pending_prefetch_opening = None
             stop_captcha_supply()
             stop_poller()
             stop_history_poller()
@@ -1641,10 +1817,19 @@ def run(settings: Settings, *, session: Any = None,
 
         def remember_openings(selection: list[dict[str, Any]]) -> None:
             nonlocal known_targets, known_openings
+            previous_openings = known_openings
             known_targets = merge_openings(known_targets, selection, clock())
             known_openings = sorted(set(opening_windows(list(known_targets.values()))))[:128]
+            if known_openings != previous_openings:
+                if history_poller is not None:
+                    hist_reschedule = getattr(history_poller, 'reschedule', None)
+                    if callable(hist_reschedule):
+                        hist_reschedule()
+                if captcha_supply is not None:
+                    captcha_supply.reschedule()
 
         while True:
+            wake_at: float | None = None
             try:
                 scan_started = clock()
                 work_updated.clear()
@@ -1668,6 +1853,8 @@ def run(settings: Settings, *, session: Any = None,
                 if reader_auth_expired and authenticated:
                     invalidate_authentication()
                     log_run('notice', '活动列表线程发现登录过期，重新认证')
+                if authenticated:
+                    note_opening_events(clock())
                 sync_poller()
                 sync_history_poller()
                 if not authenticated:
@@ -1698,9 +1885,11 @@ def run(settings: Settings, *, session: Any = None,
                     sync_poller()
                     stop_history_poller()
                     sync_history_poller()
+                    if managed_captcha and settings.captcha_prefetch:
+                        start_captcha_supply(prefetch=True)
                 note_opening_events(clock())
                 if background_poller:
-                    schedule_opening()
+                    wake_at = schedule_opening()
                 mine_seconds = 0.0
                 refresh_mine = False
                 background_history = history_poller.snapshot() if history_poller is not None else None
@@ -1738,7 +1927,7 @@ def run(settings: Settings, *, session: Any = None,
                         note_opening_events(clock())
                         if possible and managed_captcha:
                             start_captcha_supply()
-                        schedule_opening()
+                        wake_at = schedule_opening()
                         raise QueryInFlight
                     history = query_mine()
                     if not background_poller:
@@ -1793,7 +1982,7 @@ def run(settings: Settings, *, session: Any = None,
                 task.data['selection'] = dict(updated_at=clock(), activities=details)
                 health(last_query_at=clock(), failure_count=0, activity_count=len(rows),
                        candidate_count=len(candidates), phase='captcha' if candidates else 'waiting')
-                wake_at: float | None = None
+                wake_at = None
                 if not candidates:
                     wake_at = schedule_opening()
                     candidates_seen = False
@@ -1853,6 +2042,7 @@ def run(settings: Settings, *, session: Any = None,
                                rows_age=round(rows_age, 3), rows_data_age=round(rows_data_age, 3),
                                yyrs=lecture.taken, hdzrs=lecture.capacity, remaining=lecture.remaining,
                                precommit_save_seconds=max(0, submission_started - persist_started))
+                    code_unsent = False
                     try:
                         reply = client.submit(lecture.wid, code)
                     except RemoteError as exc:
@@ -1870,6 +2060,8 @@ def run(settings: Settings, *, session: Any = None,
                             raise
                         if str(exc) == 'unexpected_origin':
                             raise
+                        if exc.request_not_sent:
+                            code_unsent = True
                     else:
                         step_recovered()
                         success = (type(reply.get('code')) in (int, float, str)
@@ -1909,14 +2101,21 @@ def run(settings: Settings, *, session: Any = None,
                             emit_success(lecture.wid, 'submission_reply', lecture=lecture)
                             if latest_progress is not None and latest_progress.complete:
                                 report_goal_once()
-                            known_targets.pop(lecture.wid, None)
+                            known_targets = {key: value for key, value in known_targets.items()
+                                             if key != lecture.wid}
                             known_openings = sorted(set(opening_windows(list(known_targets.values()))))[:128]
                         elif captcha_wrong and captcha_source == 'prefetch':
                             diagnostic('captcha_prefetch_rejected', attempt=1)
                     finally:
                         if supply is not None:
-                            captcha_event('code_used')
-                            supply.used()
+                            if code_unsent:
+                                supply.release(result)
+                            else:
+                                captcha_event('code_used')
+                                supply.used()
+                        elif code_unsent and captcha_source == 'prefetch':
+                            prefetched_code = code
+                            prefetched_used = False
                 clear_alert('task_failed')
                 elapsed = max(0, clock() - scan_started)
                 delay, fast = scan_delay(details, clock(), elapsed, SCAN_INTERVAL,
@@ -1939,17 +2138,14 @@ def run(settings: Settings, *, session: Any = None,
                     flush_mail()
                 health(phase='waiting', next_check_at=clock() + delay, failure_count=0)
                 query_recovered()
-                if wake_at is not None:
-                    # Wake when captcha prefetch is due instead of drifting with the interval.
-                    delay = min(delay, max(0.0, wake_at - clock()))
-                pause_for_update(delay)
+                pause_for_update(delay, wake_at=wake_at)
             except AuthenticationRejected:
                 raise
             except QueryInFlight:
                 delay = reader_wait_seconds()
                 health(phase='waiting',
                        next_check_at=clock() + delay)
-                pause_for_update(delay)
+                pause_for_update(delay, wake_at=wake_at)
             except AuthenticationExpired:
                 invalidate_authentication()
                 query_failed(scan_started)
@@ -1988,7 +2184,7 @@ def run(settings: Settings, *, session: Any = None,
                 health(last_error=safe_reason, last_error_at=clock(), failure_count=0,
                        phase='waiting',
                        next_check_at=clock() + delay)
-                pause_for_update(delay)
+                pause_for_update(delay, wake_at=wake_at)
                 continue
     except (KeyboardInterrupt, EOFError):
         log_run('notice', '任务已停止')

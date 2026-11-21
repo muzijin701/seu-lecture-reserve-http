@@ -119,7 +119,10 @@ class CaptchaSupply:
 
     def __init__(self, fetch: Callable[[threading.Event], PreparedCaptcha | None], *,
                  clock: Callable[[], float], refresh_interval: float,
-                 on_update: Callable[[], None] | None, on_exit: Callable[[], None]):
+                 on_update: Callable[[], None] | None, on_exit: Callable[[], None],
+                 mode: Callable[[], str] | None = None,
+                 keepalive: Callable[[threading.Event], None] | None = None,
+                 keepalive_interval: float = 30.0):
         self._condition = threading.Condition()
         self._code: PreparedCaptcha | None = None
         self._in_use = False
@@ -129,40 +132,131 @@ class CaptchaSupply:
         self.failed_since: float | None = None
         self.exhausted = False
         self._attempts = 0
+        self._auth_parked = False
+        self._force_refresh = False
+        self._pending_force = False
+        self._in_flight_action: str | None = None
 
         def run() -> None:
+            last_keepalive: float | None = None
             try:
                 while True:
+                    action = 'fetch'
                     with self._condition:
                         while not self._stopped.is_set():
-                            if self._in_use or self.exhausted:
+                            if self._in_use or self._auth_parked:
                                 self._condition.wait()
-                            elif self._code is not None:
+                                continue
+                            current_mode = mode() if mode is not None else 'active'
+                            if self._force_refresh and current_mode == 'active':
+                                self._force_refresh = False
+                                self._code = None
+                                self._attempts = 0
+                                self.exhausted = False
+                                self.failed_since = None
+                                action = 'fetch'
+                                self._in_flight_action = 'fetch'
+                                break
+                            if current_mode == 'idle':
+                                self._code = None
+                                self.failed_since = None
+                                self._condition.wait(0.2)
+                                continue
+                            if current_mode == 'keepalive':
+                                self._code = None
+                                self.failed_since = None
+                                if keepalive is None:
+                                    self._condition.wait(0.2)
+                                    continue
+                                now = clock()
+                                if last_keepalive is None or now - last_keepalive >= keepalive_interval:
+                                    last_keepalive = now
+                                    action = 'keepalive'
+                                    self._in_flight_action = 'keepalive'
+                                    break
+                                wait = min(last_keepalive + keepalive_interval - now, 0.2)
+                                self._condition.wait(max(0.0, wait))
+                                continue
+                            if current_mode == 'pre_fast_quiet':
+                                self.failed_since = None
+                                self._condition.wait(0.2)
+                                continue
+                            if self.exhausted:
+                                self._condition.wait(0.2 if mode is not None else None)
+                                continue
+                            if self._code is not None:
                                 remaining = self._code.at + self._refresh_interval - clock()
                                 if 0 < remaining <= self._refresh_interval:
-                                    self._condition.wait(remaining)
-                                else:
-                                    self._code = None
-                            else:
-                                break
-                        if self._stopped.is_set():
+                                    self._condition.wait(min(remaining, 0.2) if mode is not None else remaining)
+                                    continue
+                                self._code = None
+                            action = 'fetch'
+                            self._in_flight_action = 'fetch'
+                            break
+                        else:
                             return
+                    if action == 'keepalive':
+                        assert keepalive is not None
+                        try:
+                            keepalive(self._stopped)
+                        except (AuthenticationExpired, AuthenticationRejected):
+                            with self._condition:
+                                self._in_flight_action = None
+                                self._pending_force = False
+                                self._force_refresh = False
+                                self._auth_parked = True
+                                self.exhausted = True
+                            continue
+                        except Exception:
+                            with self._condition:
+                                self._in_flight_action = None
+                                if self._pending_force:
+                                    self._pending_force = False
+                                    self._force_refresh = True
+                            continue
+                        with self._condition:
+                            self._in_flight_action = None
+                            if self._pending_force:
+                                self._pending_force = False
+                                self._force_refresh = True
+                        continue
                     try:
                         code = fetch(self._stopped)
-                    except (AuthenticationExpired, AuthenticationRejected, BusinessRejected):
+                    except (AuthenticationExpired, AuthenticationRejected):
                         with self._condition:
+                            self._in_flight_action = None
+                            self._pending_force = False
+                            self._force_refresh = False
+                            self._auth_parked = True
                             self.exhausted = True
                         continue
+                    except BusinessRejected:
+                        with self._condition:
+                            self._in_flight_action = None
+                            self._pending_force = False
+                            if self.failed_since is None:
+                                self.failed_since = clock()
+                            self.exhausted = True
+                        continue
+                    except BaseException:
+                        with self._condition:
+                            self._in_flight_action = None
+                            self._pending_force = False
+                        raise
                     with self._condition:
+                        self._in_flight_action = None
+                        self._pending_force = False
                         if self._stopped.is_set():
                             return
                         self._code = code
                         if code is not None:
                             self.failed_since = None
                             self._attempts = 0
-                        elif self.failed_since is None:
-                            self.failed_since = clock()
-                        if code is None:
+                            self.exhausted = False
+                            last_keepalive = code.at
+                        else:
+                            if self.failed_since is None:
+                                self.failed_since = clock()
                             self._attempts += 1
                             self.exhausted = self._attempts >= EVENT_ATTEMPTS
                     if code is not None and on_update is not None:
@@ -181,12 +275,33 @@ class CaptchaSupply:
         with self._condition:
             return self._code
 
-    def request_refresh(self) -> None:
+    def request_refresh(self, *, force: bool = False) -> None:
         with self._condition:
-            if self.exhausted:
+            if self._auth_parked:
+                return
+            if force:
+                if not self._in_use:
+                    self._code = None
                 self._attempts = 0
                 self.exhausted = False
+                self.failed_since = None
+                if self._in_flight_action == 'keepalive':
+                    self._pending_force = True
+                elif self._in_flight_action == 'fetch':
+                    return
+                else:
+                    self._force_refresh = True
+                    self._condition.notify()
+                return
+            if self.exhausted and self._in_flight_action != 'fetch':
+                self._attempts = 0
+                self.exhausted = False
+                self.failed_since = None
                 self._condition.notify()
+
+    def reschedule(self) -> None:
+        with self._condition:
+            self._condition.notify()
 
     def take(self, code: PreparedCaptcha) -> bool:
         with self._condition:
@@ -200,6 +315,15 @@ class CaptchaSupply:
         with self._condition:
             self._in_use = False
             self._condition.notify()
+
+    def release(self, code: PreparedCaptcha) -> None:
+        """Return an unsent code so the next round can reuse it without refetching."""
+        with self._condition:
+            if self._in_use:
+                self._in_use = False
+                if not self._stopped.is_set() and not self._auth_parked and self._code is None:
+                    self._code = code
+                self._condition.notify()
 
     def stop(self) -> None:
         with self._condition:

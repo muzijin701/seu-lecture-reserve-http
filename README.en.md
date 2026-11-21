@@ -34,27 +34,36 @@ Open [http://127.0.0.1:8080](http://127.0.0.1:8080) locally. For a server, use i
 
 ## Use
 
-Sign in → add a university account → choose categories, online/offline settings and campuses → save → start reservations. When the SMS dialog appears, send the SMS and enter its six-digit code.
+Follow four steps to start automatic booking:
 
-- **No selected campus means no offline bookings.** Leave the recipient address empty to disable email.
-- Closing the browser or signing out leaves the task running. Use Stop to end it. Stopping or deleting a local account does not cancel university reservations.
-- The reference goal is eight valid reservations, including mental health, law and art. Attendance is not required for this count; salons do not count. **Booking continues after the goal is reached.** The university decides official credit.
-- A submission succeeds only when its receipt contains both `code=0` and `datas=1`, accepting their string equivalents. Rejections and uncertain replies are recorded; the next round continues.
-- Scheduling uses the task host's clock (check NTP synchronization before opening). At T−9 seconds, the client automatically prefetches a captcha, refreshes your existing reservations and prewarms the submission connection; at opening time it submits as soon as the university time, the started flag, or the host T+90 ms fallback passes. See the [query strategy](docs/thread-query-strategy.md) for prewarming, retries and session recovery.
+1. **Sign in and add an account**: Open the console, sign in with the administrator account from `.env`, and add a university account (display name, student ID, and password).
+2. **Choose filters and save**: Select lecture categories, online/offline options, allowed offline campuses, and an optional recipient email, then save. **No selected campus means no offline bookings**, and an empty email disables notifications.
+3. **Start and finish SMS verification**: Click Start. When the SMS dialog appears, request the code and enter the six digits.
+4. **Leave it running**: Once the run log shows normal activity queries, the account is ready. Closing the browser or signing out keeps tasks running; click Stop to end a task. Stopping or deleting a local account does **not** cancel university reservations.
 
-The single page has a fixed account sidebar plus five fixed-size areas: configuration, run log, activities, my activities and interface responses. Account cards scroll inside the sidebar and the selected account is highlighted; each main area scrolls internally, while the page itself also scrolls to fit the larger areas. The two activity views are read-only. The response area keeps an expanded response open while the page refreshes every two seconds and shows the latest complete business response from each of four endpoints, with credentials and session tickets redacted.
+Key behavior to know:
+
+- **Automatic pre-opening warmup**: Scheduling uses the host clock (check NTP sync before opening). When a future opening is known, sessions periodically keep their connections warm before T−30 s; at T−10 s the client enters fast opening, fetches a fresh captcha, refreshes your reservations, and prewarms the submission connection so it can submit right at opening time. See the [query strategy](docs/thread-query-strategy.md) for the full timeline.
+- **How success is confirmed**: A submission succeeds only when the reply contains both `code=0` and `datas=1` (accepting string equivalents). Rejections and uncertain replies are logged and retried on later rounds; if a failure happens before the request is sent (connection setup), the unused captcha is kept and reused on the next round.
+- **Reference goal**: The progress indicator tracks 8 valid formal lectures (at least 1 each in mental health, law, and art; attendance is not required; salons do not count). **Booking continues after the goal is reached**, and official credit is decided by the university.
+
+The single-page console has a fixed account sidebar (scrollable, selected account highlighted) and five fixed-height panels: **Configuration, Run Log, Activities, My Activities, and Interface Responses** (each scrolls internally while the page also scrolls). The two activity panels are read-only; the response panel keeps expanded replies open during 2-second refreshes and redacts credentials and session tickets.
+
+On mobile, the account status bar links directly to the Run Log, Activities, My Activities, and Interface Responses.
 
 | What you need | Read |
 | --- | --- |
 | Account operations, SMS, backups, upgrades and deployment | [Web guide](docs/web.md) |
 | CLI commands, email and troubleshooting | [Usage guide](docs/usage.md) |
-| Threads, timing, prewarming and recovery | [Query strategy](docs/thread-query-strategy.md) |
+| Opening timeline, keepalive, prewarming and recovery | [Query strategy](docs/thread-query-strategy.md) |
 | Selection, counting, conflicts and success conditions | [Product rules](docs/requirements.md) |
 
 Stop and back up before upgrading an older state format. The [version 3 upgrade instructions](docs/web.md#更新已有部署) apply to incompatible old data; ordinary updates do not require clearing accounts again.
 
 ## Live results and development
 
-The latest complete opening run was 2026-11-15 19:00 (`a23f139`): two accounts each booked two non-conflicting online lectures (4/4 submissions succeeded on the first attempt), verifying T−9 s preparation, 9-second connection reuse, the T+90 ms host fallback, and ~0.51 s captcha refill for sequential bookings; see [November 8](docs/acceptance/2026-11-08-live-opening.md) for an earlier full opening log. See [validation status](docs/acceptance/2026-11-05-prep-history-goal.md) for verified coverage and open items.
+Two accounts made four successful first-attempt submissions on November 15 (`a23f139`) and two on November 16 (`5e4c82e`). On November 19, both sessions on `5e4c82e` timed out during prewarming. The only submission attempt stopped at the TLS handshake, before the request was sent. [Server opening records](docs/acceptance/server-opening-runs.md)
+
+A November 21 read-only comparison against the school service verified connection reuse after keepalive and reuse of the same captcha after an unsent request. The current implementation still needs a peak-time opening test with a real reservation receipt. [Validation status](docs/acceptance/2026-11-05-prep-history-goal.md)
 
 See [development checks](docs/usage.md#开发检查与真实学校测试), the [glossary](GLOSSARY.md) and the [documentation index](docs/README.md) for design decisions and historical runs. Retired designs remain in Git history. Detailed guides are maintained in Chinese.

@@ -76,6 +76,8 @@ class ActivityPoller:
                  clock: Callable[[], float] = time.monotonic,
                  on_exit: Callable[[], None] | None = None,
                  on_error: Callable[[BaseException], None] | None = None,
+                 keepalive: Callable[[], None] | None = None,
+                 keepalive_interval: float | Callable[[], float | None] | None = None,
                  name: str = 'activity-poller'):
         self._query = query
         self._interval = interval
@@ -83,6 +85,8 @@ class ActivityPoller:
         self._clock = clock
         self._on_exit = on_exit
         self._on_error = on_error
+        self._keepalive = keepalive
+        self._keepalive_interval = keepalive_interval
         self._name = name
         self._lock = threading.Lock()
         self._snapshot: Snapshot | None = None
@@ -97,6 +101,7 @@ class ActivityPoller:
         # Completion count that satisfies a pending refresh request (0 = none pending).
         self._refresh_target = 0
         self._exhausted = False
+        self._auth_parked = False
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._exit_called = False
@@ -168,6 +173,8 @@ class ActivityPoller:
         if not self.running:
             return 0
         with self._lock:
+            if self._auth_parked:
+                return 0
             target = max(self._refresh_target, self._polls + 1)
             self._refresh_target = target
             self._exhausted = False
@@ -192,6 +199,7 @@ class ActivityPoller:
             if self._event_driven:
                 with self._lock:
                     self._exhausted = True
+                    self._auth_parked = True
             return False
         except BusinessRejected as exc:
             self._finish_failure(exc, auth=False)
@@ -236,6 +244,7 @@ class ActivityPoller:
         with self._lock:
             self._refresh_target = 0
             self._exhausted = False
+            self._auth_parked = False
             self._auth_expired = False
             self._in_flight_since = None
         self._thread = threading.Thread(target=self._run, name=self._name, daemon=True)
@@ -276,24 +285,67 @@ class ActivityPoller:
                 return
             self._wait_before_next_poll(self._next_interval(), since=started)
 
+    def _keepalive_once(self) -> None:
+        if self._keepalive is None:
+            return
+        started = self._clock()
+        with self._lock:
+            self._in_flight_since = started
+        try:
+            self._keepalive()
+        except (AuthenticationExpired, AuthenticationRejected) as exc:
+            with self._lock:
+                self._in_flight_since = None
+                self._exhausted = True
+                self._auth_parked = True
+            self._notify_error(exc)
+        except Exception as exc:
+            with self._lock:
+                self._in_flight_since = None
+            self._notify_error(exc)
+        else:
+            with self._lock:
+                self._in_flight_since = None
+
     def _run_event_driven(self) -> None:
+        last_activity = self._clock()
         while not self._stop.is_set():
-            attempts = 0
+            with self._lock:
+                parked = self._auth_parked
+            if not parked:
+                attempts = 0
+                while not self._stop.is_set():
+                    last_activity = self._clock()
+                    succeeded = self.poll_once()
+                    self._consume_satisfied_refresh()
+                    if self._stop.is_set() or self.auth_expired:
+                        return
+                    if succeeded or self.exhausted:
+                        break
+                    attempts += 1
+                    if attempts >= EVENT_ATTEMPTS:
+                        with self._lock:
+                            self._exhausted = True
+                        break
             while not self._stop.is_set():
-                succeeded = self.poll_once()
-                self._consume_satisfied_refresh()
-                if self._stop.is_set() or self.auth_expired:
+                action = self._wait_for_refresh(since=last_activity)
+                if action == 'stop':
                     return
-                if succeeded or self.exhausted:
+                if action == 'refresh':
                     break
-                attempts += 1
-                if attempts >= EVENT_ATTEMPTS:
-                    with self._lock:
-                        self._exhausted = True
-                    break
-            if self._stop.is_set():
-                return
-            self._wait_for_refresh()
+                if action == 'keepalive':
+                    if self._next_keepalive_interval() is None:
+                        continue
+                    last_activity = self._clock()
+                    self._keepalive_once()
+
+    def _next_keepalive_interval(self) -> float | None:
+        interval = self._keepalive_interval
+        if callable(interval):
+            interval = interval()
+        if interval is None:
+            return None
+        return max(0.0, float(interval))
 
     def _next_interval(self) -> float | None:
         interval = self._interval
@@ -352,13 +404,28 @@ class ActivityPoller:
                 continue
             interval = updated
 
-    def _wait_for_refresh(self) -> None:
-        """Event-driven wait: only a new refresh event (or stop) starts another task."""
+    def _wait_for_refresh(self, *, since: float = 0.0) -> str:
+        """Event-driven wait: wake on a refresh event, a periodic HEAD keepalive, or stop."""
         while not self._stop.is_set():
+            with self._lock:
+                parked = self._auth_parked
+            if parked:
+                self._wake.wait(WAIT_SLICE)
+                self._wake.clear()
+                continue
             if self._refresh_pending():
-                return
-            self._wake.wait(WAIT_SLICE)
+                return 'refresh'
+            interval = self._next_keepalive_interval() if self._keepalive is not None else None
+            if interval is None:
+                wait = WAIT_SLICE
+            else:
+                remaining = since + interval - self._clock()
+                if remaining <= 0:
+                    return 'keepalive'
+                wait = min(remaining, WAIT_SLICE)
+            self._wake.wait(wait)
             self._wake.clear()
+        return 'stop'
 
     def _call_exit(self) -> None:
         if self._exit_called:

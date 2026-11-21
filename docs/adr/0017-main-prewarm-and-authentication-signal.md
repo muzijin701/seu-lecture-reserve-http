@@ -6,6 +6,8 @@ status: accepted
 
 [文档导航](../README.md) · [查询策略](../thread-query-strategy.md)
 
+[ADR-0020](0020-head-keepalive-and-ten-second-budgets.md) 已更新开放前 HEAD 保活与统一十秒预算。本记录继续说明认证信号与恢复职责。
+
 2026 年 11 月 7 日，用户选择减少主线程提交前的网络等待：主线程负责调度和提交，活动列表线程帮助发现登录失效；不增加每轮联网检查。该选择调整了 [ADR-0016](0016-school-compatible-automatic-client.md) 的预热分类、重试上限和认证职责。11 月 12 日将准备触发前移到 T−9、HEAD 单次预算改为三秒；输入维护边界由 [ADR-0019](0019-input-ownership-without-age-expiry.md) 补充，以下参数同步为当前决策。
 
 ## HEAD 预热按事件执行
