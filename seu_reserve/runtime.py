@@ -122,7 +122,7 @@ class CaptchaSupply:
                  on_update: Callable[[], None] | None, on_exit: Callable[[], None],
                  mode: Callable[[], str] | None = None,
                  keepalive: Callable[[threading.Event], None] | None = None,
-                 keepalive_interval: float = 30.0):
+                 keepalive_interval: float | Callable[[], float] = 30.0):
         self._condition = threading.Condition()
         self._code: PreparedCaptcha | None = None
         self._in_use = False
@@ -139,6 +139,7 @@ class CaptchaSupply:
 
         def run() -> None:
             last_keepalive: float | None = None
+            next_keepalive_delay: float | None = None
             try:
                 while True:
                     action = 'fetch'
@@ -160,6 +161,7 @@ class CaptchaSupply:
                             if current_mode == 'idle':
                                 self._code = None
                                 self.failed_since = None
+                                next_keepalive_delay = None
                                 self._condition.wait(0.2)
                                 continue
                             if current_mode == 'keepalive':
@@ -168,13 +170,17 @@ class CaptchaSupply:
                                 if keepalive is None:
                                     self._condition.wait(0.2)
                                     continue
+                                if next_keepalive_delay is None:
+                                    delay = keepalive_interval() if callable(keepalive_interval) else keepalive_interval
+                                    next_keepalive_delay = max(0.0, float(delay))
                                 now = clock()
-                                if last_keepalive is None or now - last_keepalive >= keepalive_interval:
+                                if last_keepalive is None or now - last_keepalive >= next_keepalive_delay:
                                     last_keepalive = now
+                                    next_keepalive_delay = None
                                     action = 'keepalive'
                                     self._in_flight_action = 'keepalive'
                                     break
-                                wait = min(last_keepalive + keepalive_interval - now, 0.2)
+                                wait = min(last_keepalive + next_keepalive_delay - now, 0.2)
                                 self._condition.wait(max(0.0, wait))
                                 continue
                             if current_mode == 'pre_fast_quiet':
@@ -254,6 +260,7 @@ class CaptchaSupply:
                             self._attempts = 0
                             self.exhausted = False
                             last_keepalive = code.at
+                            next_keepalive_delay = None
                         else:
                             if self.failed_since is None:
                                 self.failed_since = clock()

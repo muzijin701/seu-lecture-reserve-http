@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import socket
 import sqlite3
 import subprocess
@@ -108,7 +109,13 @@ def assert_hardened(response):
     assert response.headers['cache-control'] == 'no-store'
     assert response.headers['x-content-type-options'] == 'nosniff'
     assert response.headers['referrer-policy'] == 'same-origin'
-    assert response.headers['content-security-policy'].startswith("default-src 'self'; script-src 'self'")
+    assert response.headers['x-frame-options'] == 'DENY'
+    assert response.headers['cross-origin-opener-policy'] == 'same-origin-allow-popups'
+    assert response.headers['cross-origin-resource-policy'] == 'same-origin'
+    assert response.headers['permissions-policy'] == 'camera=(), geolocation=(), microphone=()'
+    csp = response.headers['content-security-policy']
+    assert csp.startswith("default-src 'self'; script-src 'self'")
+    assert "require-trusted-types-for 'script'" in csp
     assert 'strict-transport-security' not in response.headers
 
 
@@ -1163,3 +1170,39 @@ def test_oversized_chunked_body_is_rejected_on_received_bytes(tmp_path):
         thread.join(5)
         sock.close()
     assert not thread.is_alive()
+
+
+def test_frontend_modern_accessibility_dark_mode_and_asset_cleanup(web):
+    client, _, _ = web
+    assert client.get('/assets/landscape.png').status_code == 404
+
+    page = client.get('/').text
+    assert '<meta name="color-scheme" content="light dark">' in page
+    assert page.count('<main') == 1 and page.count('</main>') == 1
+    assert 'popover="manual"' in page and 'id="toast-close"' in page
+    assert '<form method="dialog"' in page
+    assert '邮件通知' in page and '重大告警邮件' not in page
+    assert '<i class="dot" aria-hidden="true">' in page
+    assert '<i class="dot amber" aria-hidden="true">' in page
+    assert 'surface-card' in page and 'class="glass' not in page and ' glass' not in page
+    challenge_section = page.split('id="challenge-dialog"', 1)[1].split('</dialog>', 1)[0]
+    assert 'id="challenge-status"' in challenge_section
+    for field_id in ('login-username', 'login-password', 'account-name', 'account-username',
+                     'account-password', 'account-recipient', 'opt-online', 'opt-offline', 'sms-code'):
+        assert f'for="{field_id}"' in page
+
+    css = client.get('/assets/style.css').text
+    assert 'color-scheme: light dark' in css
+    assert 'light-dark(' in css
+    assert '@media (prefers-color-scheme: dark)' in css
+    assert '.response-summary::before' in css
+    assert ':user-invalid' in css
+    assert 'scrollbar-width' not in css
+    assert not re.search(r'font-size\s*:\s*[^;}]*px', css, re.IGNORECASE)
+
+    js = client.get('/assets/app.js').text
+    assert 'visibilitychange' in js
+    assert 'Asia/Shanghai' in js
+    assert 'challenge-status' in js
+    assert 'busyActions' in js
+    assert r'data:image\/(?:png|jpeg|gif|webp);base64,' in js and 'svg+xml' not in js

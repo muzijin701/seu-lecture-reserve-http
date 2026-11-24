@@ -43,7 +43,7 @@ Follow four steps to start automatic booking:
 
 Key behavior to know:
 
-- **Automatic pre-opening warmup**: Scheduling uses the host clock (check NTP sync before opening). When a future opening is known, sessions periodically keep their connections warm before T−30 s; at T−10 s the client enters fast opening, fetches a fresh captcha, refreshes your reservations, and prewarms the submission connection so it can submit right at opening time. See the [query strategy](docs/thread-query-strategy.md) for the full timeline.
+- **Automatic pre-opening warmup**: Scheduling uses the host clock (check NTP sync before opening). When a near-term opening is known, sessions keep their connections warm at jittered intervals from 30 minutes to 30 seconds before opening; at T−10 s the client enters fast opening, fetches a fresh captcha, refreshes your reservations, and prewarms the submission connection so it can submit right at opening time. See the [query strategy](docs/thread-query-strategy.md) for the full timeline.
 - **How success is confirmed**: A submission succeeds only when the reply contains both `code=0` and `datas=1` (accepting string equivalents). Rejections and uncertain replies are logged and retried on later rounds; if a failure happens before the request is sent (connection setup), the unused captcha is kept and reused on the next round.
 - **Reference goal**: The progress indicator tracks 8 valid formal lectures (at least 1 each in mental health, law, and art; attendance is not required; salons do not count). **Booking continues after the goal is reached**, and official credit is decided by the university.
 
@@ -64,6 +64,6 @@ Stop and back up before upgrading an older state format. The [version 3 upgrade 
 
 Two accounts made four successful first-attempt submissions on November 15 (`a23f139`) and two on November 16 (`5e4c82e`). On November 19, both sessions on `5e4c82e` timed out during prewarming. The only submission attempt stopped at the TLS handshake, before the request was sent. [Server opening records](docs/acceptance/server-opening-runs.md)
 
-A November 21 read-only comparison against the school service verified connection reuse after keepalive and reuse of the same captcha after an unsent request. The current implementation still needs a peak-time opening test with a real reservation receipt. [Validation status](docs/acceptance/2026-11-05-prep-history-goal.md)
+On November 24 (`f616985`), a single-account live opening booked two online lectures on first attempt with full connection reuse across keepalive, prewarming, captcha refill, and both submissions (zero cold handshakes); post-run improvements (the 30-minute-to-30-second jittered keepalive window, post-completion refill cutoff, and success-mail status tracking) plus multi-account peak congestion and failure paths still await future live verification. [Validation status](docs/acceptance/2026-11-05-prep-history-goal.md)
 
 See [development checks](docs/usage.md#开发检查与真实学校测试), the [glossary](GLOSSARY.md) and the [documentation index](docs/README.md) for design decisions and historical runs. Retired designs remain in Git history. Detailed guides are maintained in Chinese.

@@ -3,162 +3,206 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>东南大学素养讲座预约控制台</title>
   <link rel="icon" href="/assets/logo.png" type="image/png">
   <link rel="stylesheet" href="/assets/style.css">
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
-  <section id="login-view" class="login-view" aria-labelledby="login-title">
-    <div class="glass login-card">
-      <img class="login-logo" src="/assets/logo.png" width="88" height="88" alt="">
-      <h1 id="login-title">登录控制台</h1><p class="muted">使用服务器配置中的管理员账号。</p>
-      <form id="login-form"><label>管理员账号<input name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" maxlength="80" required></label><label>密码<input name="password" type="password" autocomplete="current-password" maxlength="1024" required></label><p id="login-error" class="error" role="alert"></p><button class="primary full" type="submit">登录</button></form>
-      <p class="fine">管理员登录与账号认证相互独立。</p>
+  <main id="app">
+    <div id="login-view" class="login-view">
+      <div class="surface-card login-card">
+        <img class="login-logo" src="/assets/logo.png" width="88" height="88" alt="">
+        <h1 id="login-title">登录控制台</h1>
+        <p class="muted">使用服务器配置中的管理员账号。</p>
+        <form id="login-form" aria-labelledby="login-title">
+          <div class="field">
+            <label for="login-username">管理员账号</label>
+            <input id="login-username" name="username" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="80" aria-describedby="login-error" required>
+          </div>
+          <div class="field">
+            <label for="login-password">密码</label>
+            <input id="login-password" name="password" type="password" autocomplete="current-password" enterkeyhint="done" maxlength="1024" aria-describedby="login-error" required>
+          </div>
+          <p id="login-error" class="error" role="alert"></p>
+          <button class="primary full" type="submit">登录</button>
+        </form>
+        <p class="fine">管理员登录与账号认证相互独立。</p>
+      </div>
     </div>
-  </section>
 
-  <main id="dashboard" hidden>
-    <!-- 左栏：固定账号侧栏（顶部品牌/管理员/连接状态/统计，其余只放账号卡片） -->
-    <aside class="sidebar">
-      <section class="area account-area" aria-labelledby="accounts-title">
-        <div class="sidebar-head">
-          <a class="brand" href="/" aria-label="东南大学素养讲座预约控制台"><img src="/assets/logo.png" width="34" height="34" alt=""><span>东南大学素养讲座预约控制台</span></a>
-          <div id="user-tools" class="user-tools" hidden>
-            <div class="admin-identity"><span class="muted small">管理员</span><strong id="admin-name"></strong></div>
-            <button id="logout-button" class="quiet" type="button">退出登录</button>
-          </div>
-          <div class="overview" aria-label="账号统计"><span><i class="dot"></i><b id="running-count">0</b> 运行中</span><span><i class="dot amber"></i><b id="attention-count">0</b> 待关注</span><span class="overview-total"><b id="total-count">0</b> 个账号</span></div>
-          <p id="connection-status" class="connection-status">正在读取状态…</p>
-        </div>
-        <div class="sidebar-accounts">
-          <h2 id="accounts-title" class="sidebar-label">账号</h2>
-          <div id="account-grid" class="account-grid">
-            <button id="add-account" class="account-card add-card" type="button" aria-pressed="false">
-              <span class="add-symbol" aria-hidden="true">＋</span>新增账号
-            </button>
-          </div>
-        </div>
-      </section>
-      <p class="fine list-note">关闭网页或退出登录后，预约任务继续运行。</p>
-    </aside>
-
-    <div class="workspace">
-      <!-- 主区顶部：选中账号的紧凑状态栏（运行摘要、操作按钮、认证提示） -->
-      <section class="status-bar glass" aria-labelledby="detail-name">
-        <div class="status-main">
-          <div class="status-heading"><h1 id="detail-name">新增账号</h1><span id="detail-sub" class="small muted">选择账号查看运行状态</span><span id="detail-state" class="badge">等待配置</span></div>
-          <div id="runtime-detail" class="runtime-detail" hidden>
-            <div class="status-progress">
-              <div class="progress-line"><div><strong id="completed-count">—</strong><span>/ 8 已预约</span></div><span id="planned-count" class="muted small">参考目标：未知</span></div>
-              <progress id="goal-progress" value="0" max="8" aria-label="参考目标进度"></progress>
-              <div id="category-progress" class="category-progress"></div>
+    <div id="dashboard" hidden>
+      <!-- 左栏：固定账号侧栏（顶部品牌/管理员/连接状态/统计，其余只放账号卡片） -->
+      <aside class="sidebar" aria-label="账号侧栏">
+        <section class="area account-area">
+          <div class="sidebar-head">
+            <a class="brand" href="/" aria-label="东南大学素养讲座预约控制台"><img src="/assets/logo.png" width="34" height="34" alt=""><span>东南大学素养讲座预约控制台</span></a>
+            <div id="user-tools" class="user-tools" hidden>
+              <div class="admin-identity"><span class="muted small">管理员</span><strong id="admin-name"></strong></div>
+              <button id="logout-button" class="quiet" type="button">退出登录</button>
             </div>
-            <dl class="status-facts"><div><dt>最近成功查询</dt><dd id="last-query">—</dd></div><div><dt>下次检查</dt><dd id="next-check">—</dd></div><div><dt>当前候选</dt><dd id="candidate-count">—</dd></div><div><dt>重大告警邮件</dt><dd id="mail-state">—</dd></div></dl>
-            <p id="account-error" class="error" role="status"></p>
-            <p id="account-hint" class="fine"></p>
+            <div class="overview"><span><i class="dot" aria-hidden="true"></i><b id="running-count">0</b> 运行中</span><span><i class="dot amber" aria-hidden="true"></i><b id="attention-count">0</b> 待关注</span><span class="overview-total"><b id="total-count">0</b> 个账号</span></div>
+            <p id="connection-status" class="connection-status">正在读取状态…</p>
+            <p id="connection-alert" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
           </div>
-        </div>
-        <div class="status-side">
-          <div class="account-actions"><button id="start-button" type="button" class="primary">启动预约</button><button id="stop-button" type="button" class="secondary">停止</button><button id="test-mail-button" type="button" class="secondary">测试邮件</button><button id="delete-button" type="button" class="secondary danger">删除账号</button></div>
-          <div id="challenge-note" class="challenge-note" hidden>
-            <p class="challenge-note-title">该账号需要人工认证</p>
-            <p id="challenge-note-label" class="challenge-note-label"></p>
-            <button id="open-challenge" class="secondary" type="button">打开认证弹框</button>
+          <div class="sidebar-accounts">
+            <h2 id="accounts-title" class="sidebar-label">账号</h2>
+            <div id="account-grid" class="account-grid">
+              <button id="add-account" class="account-card add-card" type="button" aria-pressed="false">
+                <span class="add-symbol" aria-hidden="true">＋</span>新增账号
+              </button>
+            </div>
           </div>
-        </div>
-        <nav id="area-shortcuts" class="area-shortcuts" aria-label="区域直达" hidden>
-          <a href="#runlog-title">运行记录</a>
-          <a href="#activities-title">活动</a>
-          <a href="#mine-title">我的活动</a>
-          <a href="#responses-title">接口响应</a>
-        </nav>
-      </section>
+        </section>
+        <p class="fine list-note">关闭网页或退出登录后，预约任务继续运行。</p>
+      </aside>
 
-      <!-- 固定网格：第一行 配置｜运行记录，第二行 活动｜我的活动，第三行 接口响应（通栏） -->
-      <div class="main-grid">
-        <section class="area config-area" aria-labelledby="config-title">
-          <div class="glass area-card">
-            <div class="section-heading"><h2 id="config-title">配置</h2><span id="config-target" class="small muted">新增账号</span></div>
-            <form id="account-form" class="account-form">
-              <div class="area-body form-body">
-                <p id="draft-state" class="form-note small muted">保存后手动启动</p>
-                <div class="form-grid"><label>显示名称<input name="name" maxlength="80" required placeholder="给账号起个名字"></label><label>一卡通号<input name="username" maxlength="128" autocorrect="off" autocapitalize="none" spellcheck="false" required></label></div>
-                <label>学校密码<input name="password" type="password" maxlength="1024" autocomplete="new-password" placeholder="编辑时留空，保留原密码"></label>
-                <label>收信邮箱 <span class="muted small">可选</span><input name="recipient" type="email" inputmode="email" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" maxlength="254" placeholder="留空不发送邮件"></label>
-                <fieldset><legend>允许的类别</legend><div id="category-options" class="checkbox-grid"></div></fieldset>
-                <fieldset><legend>允许的线下校区</legend><div id="campus-options" class="checkbox-grid"></div><p class="fine">未选择校区时，不预约线下讲座。</p></fieldset>
-                <div class="checkbox-grid switches"><label><input type="checkbox" name="online">允许线上</label><label><input type="checkbox" name="offline">允许线下</label></div>
+      <div class="workspace">
+        <!-- 主区顶部：选中账号的紧凑状态栏（运行摘要、操作按钮、认证提示） -->
+        <section class="status-bar surface-card">
+          <div class="status-main">
+            <div class="status-heading"><h1 id="detail-name">新增账号</h1><span id="detail-sub" class="small muted">选择账号查看运行状态</span><span id="detail-state" class="badge">等待配置</span></div>
+            <div id="runtime-detail" class="runtime-detail" hidden>
+              <div class="status-progress">
+                <div class="progress-line"><div><strong id="completed-count">—</strong><span>/ 8 已预约</span></div><span id="planned-count" class="muted small">参考目标：未知</span></div>
+                <progress id="goal-progress" value="0" max="8" aria-label="参考目标进度"></progress>
+                <div id="category-progress" class="category-progress"></div>
               </div>
-              <p id="form-error" class="error" role="alert"></p>
-              <div class="form-footer"><button id="reload-config" class="quiet" type="button" hidden>重新加载配置</button><button id="save-button" class="primary" type="submit">保存账号</button></div>
-            </form>
-          </div>
-        </section>
-
-        <section class="area runlog-area" aria-labelledby="runlog-title">
-          <div class="glass area-card">
-            <div class="section-heading"><h2 id="runlog-title" class="area-target" tabindex="-1">运行记录</h2><span id="runlog-count" class="count">0</span></div>
-            <p id="runlog-sync" class="small muted">选中账号最近 50 条事件。</p>
-            <div class="area-body">
-              <ol id="run-log" class="run-log" role="list"></ol>
-              <p id="run-log-empty" class="muted small">暂无运行记录。启动账号后会显示任务、认证、提交结果和错误摘要。</p>
+              <dl class="status-facts"><div><dt>最近成功查询</dt><dd id="last-query">—</dd></div><div><dt>下次检查</dt><dd id="next-check">—</dd></div><div><dt>当前候选</dt><dd id="candidate-count">—</dd></div><div><dt>邮件通知</dt><dd id="mail-state">—</dd></div></dl>
+              <p id="account-error" class="error" role="status"></p>
+              <p id="account-hint" class="fine"></p>
             </div>
           </div>
-        </section>
-
-        <section class="area activities-area" aria-labelledby="activities-title">
-          <div class="glass area-card">
-            <div class="section-heading"><h2 id="activities-title" class="area-target" tabindex="-1">活动</h2><span id="activities-count" class="count">—</span></div>
-            <p id="activities-sync" class="small muted">尚未同步活动列表。</p>
-            <div class="area-body">
-              <div id="activity-list" class="activity-list"></div>
-              <p id="activities-empty" class="muted small">暂无活动快照。账号启动并成功查询学校活动列表后显示。</p>
-              <p class="fine">只读区域：不提供预约或取消按钮，请在学校官方页面操作。</p>
+          <div class="status-side">
+            <div class="account-actions"><button id="start-button" type="button" class="primary">启动预约</button><button id="stop-button" type="button" class="secondary">停止</button><button id="test-mail-button" type="button" class="secondary">测试邮件</button><button id="delete-button" type="button" class="secondary danger">删除账号</button></div>
+            <div id="challenge-note" class="challenge-note" hidden>
+              <p class="challenge-note-title">该账号需要人工认证</p>
+              <p id="challenge-note-label" class="challenge-note-label"></p>
+              <button id="open-challenge" class="secondary" type="button">打开认证弹框</button>
             </div>
           </div>
+          <nav id="area-shortcuts" class="area-shortcuts" aria-label="区域直达" hidden>
+            <a href="#runlog-title">运行记录</a>
+            <a href="#activities-title">活动</a>
+            <a href="#mine-title">我的活动</a>
+            <a href="#responses-title">接口响应</a>
+          </nav>
         </section>
 
-        <section class="area my-activities-area" aria-labelledby="mine-title">
-          <div class="glass area-card">
-            <div class="section-heading"><h2 id="mine-title" class="area-target" tabindex="-1">我的活动</h2><span id="mine-count" class="count">—</span></div>
-            <p id="mine-sync" class="small muted">尚未同步我的活动。</p>
-            <div class="area-body">
-              <div id="my-activity-list" class="activity-list"></div>
-              <p id="mine-empty" class="muted small">暂无我的活动快照。账号启动并成功查询学校数据后显示。</p>
-              <p class="fine">只读区域：状态以学校最近一次返回为准。</p>
+        <!-- 固定网格：第一行 配置｜运行记录，第二行 活动｜我的活动，第三行 接口响应（通栏） -->
+        <div class="main-grid">
+          <section class="area config-area">
+            <div class="surface-card area-card">
+              <div class="section-heading"><h2 id="config-title">配置</h2><span id="config-target" class="small muted">新增账号</span></div>
+              <form id="account-form" class="account-form" aria-labelledby="config-title">
+                <div class="area-body form-body">
+                  <p id="draft-state" class="form-note small muted">保存后手动启动</p>
+                  <div class="form-grid">
+                    <div class="field">
+                      <label for="account-name">显示名称</label>
+                      <input id="account-name" name="name" maxlength="80" enterkeyhint="next" aria-describedby="form-error" required placeholder="给账号起个名字">
+                    </div>
+                    <div class="field">
+                      <label for="account-username">一卡通号</label>
+                      <input id="account-username" name="username" maxlength="128" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" aria-describedby="form-error" required>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="account-password">学校密码</label>
+                    <p id="password-hint" class="field-hint">新增账号必填；编辑时留空则保留原密码。</p>
+                    <input id="account-password" name="password" type="password" maxlength="1024" autocomplete="new-password" enterkeyhint="next" aria-describedby="password-hint form-error" placeholder="编辑时可留空">
+                  </div>
+                  <div class="field">
+                    <label for="account-recipient">收信邮箱 <span class="muted small">可选</span></label>
+                    <input id="account-recipient" name="recipient" type="email" inputmode="email" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" maxlength="254" aria-describedby="form-error" placeholder="留空不发送邮件">
+                  </div>
+                  <fieldset><legend>允许的类别</legend><div id="category-options" class="checkbox-grid"></div></fieldset>
+                  <fieldset aria-describedby="campus-hint"><legend>允许的线下校区</legend><div id="campus-options" class="checkbox-grid"></div><p id="campus-hint" class="fine">未选择校区时，不预约线下讲座。</p></fieldset>
+                  <div class="checkbox-grid switches">
+                    <div class="check-item"><input type="checkbox" id="opt-online" name="online"><label for="opt-online">允许线上</label></div>
+                    <div class="check-item"><input type="checkbox" id="opt-offline" name="offline"><label for="opt-offline">允许线下</label></div>
+                  </div>
+                </div>
+                <p id="form-error" class="error" role="alert"></p>
+                <div class="form-footer"><button id="reload-config" class="quiet" type="button" hidden>重新加载配置</button><button id="save-button" class="primary" type="submit">保存账号</button></div>
+              </form>
             </div>
-          </div>
-        </section>
+          </section>
 
-        <section id="responses-area" class="area responses-area" aria-labelledby="responses-title">
-          <div class="glass area-card">
-            <div class="section-heading"><div class="title-line"><h2 id="responses-title" class="area-target" tabindex="-1">接口响应</h2><span id="responses-updated" class="small muted response-updated"></span></div><span class="small muted">原始 JSON · 已脱敏</span></div>
-            <div id="responses-body" class="area-body">
-              <div id="school-responses" class="school-responses"></div>
-              <p id="responses-empty" class="muted small">暂无接口响应。账号成功请求后会显示四个接口各自最近一笔正文。</p>
+          <section class="area runlog-area">
+            <div class="surface-card area-card">
+              <div class="section-heading"><h2 id="runlog-title" class="area-target" tabindex="-1">运行记录</h2><span id="runlog-count" class="count">0</span></div>
+              <p id="runlog-sync" class="small muted">选中账号最近 50 条事件。</p>
+              <div class="area-body">
+                <ol id="run-log" class="run-log" role="list"></ol>
+                <p id="run-log-empty" class="muted small">暂无运行记录。启动账号后会显示任务、认证、提交结果和错误摘要。</p>
+              </div>
             </div>
-          </div>
-        </section>
+          </section>
+
+          <section class="area activities-area">
+            <div class="surface-card area-card">
+              <div class="section-heading"><h2 id="activities-title" class="area-target" tabindex="-1">活动</h2><span id="activities-count" class="count">—</span></div>
+              <p id="activities-sync" class="small muted">尚未同步活动列表。</p>
+              <div class="area-body">
+                <div id="activity-list" class="activity-list"></div>
+                <p id="activities-empty" class="muted small">暂无活动快照。账号启动并成功查询学校活动列表后显示。</p>
+                <p class="fine">只读区域：不提供预约或取消按钮，请在学校官方页面操作。</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="area my-activities-area">
+            <div class="surface-card area-card">
+              <div class="section-heading"><h2 id="mine-title" class="area-target" tabindex="-1">我的活动</h2><span id="mine-count" class="count">—</span></div>
+              <p id="mine-sync" class="small muted">尚未同步我的活动。</p>
+              <div class="area-body">
+                <div id="my-activity-list" class="activity-list"></div>
+                <p id="mine-empty" class="muted small">暂无我的活动快照。账号启动并成功查询学校数据后显示。</p>
+                <p class="fine">只读区域：状态以学校最近一次返回为准。</p>
+              </div>
+            </div>
+          </section>
+
+          <section id="responses-area" class="area responses-area">
+            <div class="surface-card area-card">
+              <div class="section-heading"><div class="title-line"><h2 id="responses-title" class="area-target" tabindex="-1">接口响应</h2><span id="responses-updated" class="small muted response-updated"></span></div><span class="small muted">原始 JSON · 已脱敏</span></div>
+              <div id="responses-body" class="area-body">
+                <div id="school-responses" class="school-responses"></div>
+                <p id="responses-empty" class="muted small">暂无接口响应。账号成功请求后会显示四个接口各自最近一笔正文。</p>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
     </div>
   </main>
 
-  <div id="toast" class="toast glass" role="status" hidden></div>
+  <div id="toast" class="toast surface-card" popover="manual">
+    <span id="toast-message" class="toast-message" role="status" aria-live="polite" aria-atomic="true"></span>
+    <button id="toast-close" class="quiet icon-button toast-close" type="button" popovertarget="toast" popovertargetaction="hide" aria-label="关闭提示">关闭</button>
+  </div>
 
-  <dialog id="confirm-dialog" class="glass confirm-dialog" aria-labelledby="confirm-title">
+  <dialog id="confirm-dialog" class="surface-card confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
     <h2 id="confirm-title">确认操作</h2>
     <p id="confirm-message"></p>
-    <div class="form-footer"><button id="confirm-cancel" type="button" class="secondary" autofocus>取消</button><button id="confirm-accept" type="button" class="primary">确认</button></div>
+    <form method="dialog" class="form-footer">
+      <button id="confirm-cancel" type="submit" value="no" class="secondary" autofocus>取消</button>
+      <button id="confirm-accept" type="submit" value="yes" class="primary">确认</button>
+    </form>
   </dialog>
 
-  <dialog id="challenge-dialog" class="glass challenge-dialog" aria-labelledby="challenge-title">
+  <dialog id="challenge-dialog" class="surface-card challenge-dialog" aria-labelledby="challenge-title">
     <div class="section-heading"><h2 id="challenge-title">需要人工认证</h2><button id="challenge-close" class="quiet icon-button" type="button" aria-label="暂时关闭认证弹框">关闭</button></div>
     <p id="challenge-label" class="challenge-label"></p>
     <button id="send-sms" class="secondary full" type="button">发送／重发短信</button>
-    <form id="challenge-form">
-      <label id="sms-label">六位短信验证码<input id="sms-code" type="text" name="sms_code" autocomplete="one-time-code" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" pattern="[0-9]{6}" maxlength="6" placeholder="输入 6 位数字"></label>
+    <p id="challenge-status" class="status-note" role="status" aria-live="polite"></p>
+    <form id="challenge-form" aria-labelledby="challenge-title">
+      <div id="sms-field" class="field">
+        <label id="sms-label" for="sms-code">六位短信验证码</label>
+        <input id="sms-code" type="text" name="sms_code" autocomplete="one-time-code" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" pattern="[0-9]{6}" maxlength="6" placeholder="输入 6 位数字" aria-describedby="challenge-error">
+      </div>
       <p id="challenge-error" class="error" role="alert"></p>
       <button class="primary full" type="submit" id="answer-button">验证并继续</button>
     </form>

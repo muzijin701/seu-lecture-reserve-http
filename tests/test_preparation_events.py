@@ -3,6 +3,7 @@ import json
 import threading
 import time
 
+import pytest
 import requests
 
 import seu_reserve.app as app
@@ -227,7 +228,10 @@ def test_consumption_is_one_refill_event_even_if_all_refill_attempts_fail_quickl
             super().request_refresh()
 
     school = School()
-    school.activities = [lecture()]
+    school.activities = [
+        lecture(),
+        lecture('two', KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00'),
+    ]
     request = school.request
     fetched = []
 
@@ -262,7 +266,9 @@ def test_main_head_keepalive_runs_before_t30_stops_in_gap_and_prewarms_at_t10(tm
 
     now_ref = [start - 70.0]
     school = RecordingSchool()
-    monkeypatch.setattr(app.random, 'uniform', lambda low, high: 5.0 if high >= 5 else .075)
+    monkeypatch.setattr(
+        app.random, 'uniform',
+        lambda low, high: 30.0 if high >= 25.0 else 5.0 if high >= 5.0 else .3 if high >= .2 else .075)
     # Run from T-70s through T+0.1s; main keepalive fires at T-70s (fails, waits 30s) and T-40s,
     # stops during [T-30s, T-10s), and prewarms once at T-10s.
     import test_app
@@ -451,7 +457,10 @@ def test_captcha_keepalive_auth_failure_parks_permanently():
 
 def test_unsent_submission_failure_reuses_captcha_without_refilling(tmp_path, monkeypatch):
     school = School()
-    school.activities = [lecture()]
+    school.activities = [
+        lecture(),
+        lecture('two', KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00'),
+    ]
     request = school.request
     vcode_calls = []
     submitted_codes = []
@@ -480,7 +489,10 @@ def test_unsent_submission_failure_reuses_captcha_without_refilling(tmp_path, mo
 
 def test_sent_submission_timeout_replaces_captcha_before_retrying(tmp_path, monkeypatch):
     school = School()
-    school.activities = [lecture()]
+    school.activities = [
+        lecture(),
+        lecture('two', KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00'),
+    ]
     request = school.request
     submitted_codes = []
 
@@ -629,7 +641,9 @@ def test_managed_captcha_keepalive_avoids_vcode_head_and_records_t10_prefetch(tm
         time.sleep(.005)
 
     monkeypatch.setattr(requests.Session, 'request', route)
-    monkeypatch.setattr(app.random, 'uniform', lambda lower, upper: 5.0 if high_is_normal(upper) else .05)
+    monkeypatch.setattr(
+        app.random, 'uniform',
+        lambda lower, upper: 30.0 if upper >= 25.0 else 5.0 if high_is_normal(upper) else .3 if upper >= .2 else .05)
 
     def high_is_normal(upper):
         return upper >= 5.0
@@ -700,7 +714,9 @@ def test_keepalive_recovery_clears_run_log_error_dedupe(tmp_path, monkeypatch):
         time.sleep(.01)
 
     monkeypatch.setattr(requests.Session, 'request', route)
-    monkeypatch.setattr(app.random, 'uniform', lambda lower, upper: 5.0 if upper >= 5.0 else .05)
+    monkeypatch.setattr(
+        app.random, 'uniform',
+        lambda lower, upper: 30.0 if upper >= 25.0 else 5.0 if upper >= 5.0 else .3 if upper >= .2 else .05)
     import seu_reserve.poller as poller_mod
     monkeypatch.setattr(poller_mod, 'WAIT_SLICE', 0.005)
     assert app.run(app.Settings(state_dir=tmp_path, prewarm=True, captcha_prefetch=True),
@@ -740,7 +756,9 @@ def test_t10_clock_crossing_before_main_wake_does_not_double_fetch_vcode(tmp_pat
             time.sleep(.005)
 
     monkeypatch.setattr(requests.Session, 'request', route)
-    monkeypatch.setattr(app.random, 'uniform', lambda lower, upper: 5.0 if upper >= 5.0 else .05)
+    monkeypatch.setattr(
+        app.random, 'uniform',
+        lambda lower, upper: 30.0 if upper >= 25.0 else 5.0 if upper >= 5.0 else .3 if upper >= .2 else .05)
     assert app.run(app.Settings(state_dir=tmp_path, prewarm=True, captcha_prefetch=True),
                    environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
                    clock=lambda: now[0], sleep=advance, recognize=lambda _: '1234',
@@ -808,5 +826,249 @@ def test_clock_crossing_t10_mid_scan_dispatches_background_before_main_head(tmp_
                    recognize=lambda _: '1234',
                    stop=lambda: bool(head_saw_prefetch_started) or now[0] >= start) == 130
     assert head_saw_prefetch_started == [True]
+
+
+def test_no_extra_captcha_refill_after_last_opening_candidate_succeeds(tmp_path, monkeypatch):
+    start = moment('2026-10-18 19:00:00').timestamp()
+    tomorrow = '2026-10-19 19:00:00'
+    school = School()
+    school.activities = [
+        lecture('one', YYKSSJ='2026-10-18 19:00:00', YYJSSJ='2026-10-19 12:00:00',
+                KSSJ='2026-10-19 13:30:00', JSSJ='2026-10-19 15:30:00', SFKSYY=0),
+        lecture('two', HDLX_DISPLAY='人文与科学素养系列讲座_法律',
+                YYKSSJ='2026-10-18 19:00:00', YYJSSJ='2026-10-19 12:00:00',
+                KSSJ='2026-10-19 18:30:00', JSSJ='2026-10-19 20:30:00', SFKSYY=0),
+        lecture('tomorrow', HDLX_DISPLAY='人文与科学素养系列讲座-艺术类',
+                YYKSSJ=tomorrow, YYJSSJ='2026-10-20 12:00:00',
+                KSSJ='2026-10-20 18:30:00', JSSJ='2026-10-20 20:30:00', SFKSYY=0),
+    ]
+    vcode_gets = []
+    request = school.request
+
+    def route(self, method, url, **kwargs):
+        if url.endswith('vcode.do'):
+            vcode_gets.append(now[0] - start)
+        return request(method, url, **kwargs)
+
+    now = [start - 15.0]
+    post_finish_sleeps = [0]
+
+    def advance(seconds):
+        now[0] += max(seconds, 0.0)
+        if len(school.submitted) >= 2:
+            post_finish_sleeps[0] += 1
+        time.sleep(.005)
+
+    monkeypatch.setattr(requests.Session, 'request', route)
+    monkeypatch.setattr(
+        app.random, 'uniform',
+        lambda low, high: 30.0 if high >= 25.0 else 5.0 if high >= 5.0 else .3 if high >= .2 else .05)
+    assert app.run(app.Settings(state_dir=tmp_path, prewarm=True, captcha_prefetch=True),
+                   environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+                   clock=lambda: now[0], sleep=advance, recognize=lambda _: '1234',
+                   stop=lambda: post_finish_sleeps[0] >= 3 or now[0] > start + 30.0) == 130
+    assert school.submitted == ['one', 'two']
+    # 1 prefetch at T-10s + 1 refill after 'one' = 2 fetches; ZERO wasted refill after 'two'.
+    assert len(vcode_gets) == 2
+
+
+def test_captcha_supply_samples_jittered_keepalive_once_per_cycle():
+    now = [100.0]
+    keepalives = []
+    interval_calls = [0]
+    delays = iter([26.0, 34.0, 29.0])
+
+    def next_delay():
+        interval_calls[0] += 1
+        return next(delays, 30.0)
+
+    def keepalive(_):
+        keepalives.append(now[0])
+
+    supply = CaptchaSupply(lambda _: None, clock=lambda: now[0], refresh_interval=30.0,
+                           on_update=None, on_exit=lambda: None,
+                           mode=lambda: 'keepalive', keepalive=keepalive,
+                           keepalive_interval=next_delay)
+    try:
+        wait_for(lambda: len(keepalives) == 1)
+        # Wait until cycle 2 has sampled 34.0s and parked on condition wait.
+        wait_for(lambda: interval_calls[0] == 2)
+        # Advance 33.0s: still before the sampled 34.0s deadline; must NOT resample every 0.2s.
+        now[0] = 133.0
+        supply.reschedule()
+        time.sleep(.04)
+        assert len(keepalives) == 1 and interval_calls[0] == 2
+        # Reach 134.0s -> fires second keepalive and samples 29.0s for cycle 3.
+        now[0] = 134.0
+        supply.reschedule()
+        wait_for(lambda: len(keepalives) == 2 and interval_calls[0] == 3)
+        now[0] = 162.0
+        supply.reschedule()
+        time.sleep(.04)
+        assert len(keepalives) == 2 and interval_calls[0] == 3
+        now[0] = 163.0
+        supply.reschedule()
+        wait_for(lambda: len(keepalives) == 3)
+        assert keepalives == [100.0, 134.0, 163.0]
+    finally:
+        supply.stop()
+        supply.join()
+
+
+def test_keepalive_idle_outside_t30m_window_and_active_inside(tmp_path, monkeypatch):
+    start = moment('2026-10-18 19:00:00').timestamp()
+    school = School()
+    school.activities = [lecture('one', YYKSSJ='2026-10-18 19:00:00',
+                                 YYJSSJ='2026-10-19 12:00:00', SFKSYY=0)]
+    head_times = []
+    vcode_calls = []
+    request = school.request
+
+    def route(self, method, url, **kwargs):
+        if method == 'HEAD':
+            head_times.append((round(now[0] - start, 2), url.rsplit('/', 1)[-1]))
+        if url.endswith('vcode.do'):
+            vcode_calls.append(now[0] - start)
+        return request(method, url, **kwargs)
+
+    now = [start - 7200.0]
+
+    def advance(seconds):
+        now[0] += max(seconds, 0.0)
+        # Jump from T-7150s straight to T-100s once pre-window idle behavior is observed.
+        if -7160.0 <= now[0] - start < -1800.0:
+            now[0] = start - 100.0
+        time.sleep(.005)
+
+    monkeypatch.setattr(requests.Session, 'request', route)
+    monkeypatch.setattr(
+        app.random, 'uniform',
+        lambda low, high: 28.0 if high >= 25.0 else 5.0 if high >= 5.0 else .3 if high >= .2 else .05)
+    assert app.run(app.Settings(state_dir=tmp_path, prewarm=True, captcha_prefetch=True),
+                   environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+                   clock=lambda: now[0], sleep=advance, recognize=lambda _: '1234',
+                   stop=lambda: now[0] >= start - 15.0) == 130
+    assert vcode_calls == []
+    # ZERO HEAD keepalives before T-30m (-1800s); inside [T-30m, T-30s) keepalives fire and stop at T-30s.
+    assert head_times and all(-1800.0 <= rel < -30.0 for rel, _ in head_times)
+    main_heads = [rel for rel, ep in head_times if ep == 'queryActivityList.do']
+    assert any(rel < -60.0 for rel in main_heads)
+    assert not any(-30.0 <= rel < -10.0 for rel, _ in head_times)
+
+
+def test_main_keepalive_timer_resets_after_submit_reply_but_not_unsent_error(tmp_path, monkeypatch):
+    # Case 1: successful submission resets main keepalive timer, so no immediate HEAD when T2 is in [T2-30m, T2-30s).
+    t1 = moment('2026-10-18 19:00:00').timestamp()
+    t2 = t1 + 600.0
+    school = School()
+    school.activities = [
+        lecture('one', YYKSSJ='2026-10-18 19:00:00', YYJSSJ='2026-10-19 12:00:00', SFKSYY=0),
+        lecture('two', KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00',
+                YYKSSJ='2026-10-18 19:10:00', YYJSSJ='2026-10-19 12:00:00', SFKSYY=0),
+    ]
+    main_heads = []
+    original_business = app.Client.business
+
+    def track_main_heads(client, endpoint, *, method='POST', **kwargs):
+        if client.request_role == 'main' and method == 'HEAD':
+            main_heads.append(round(now[0] - t1, 2))
+        return original_business(client, endpoint, method=method, **kwargs)
+
+    now = [t1 - 15.0]
+    monkeypatch.setattr(app.Client, 'business', track_main_heads)
+    monkeypatch.setattr(requests.Session, 'request', lambda self, m, u, **kw: school.request(m, u, **kw))
+    monkeypatch.setattr(
+        app.random, 'uniform',
+        lambda low, high: 30.0 if high >= 25.0 else 5.0 if high >= 5.0 else .3 if high >= .2 else .05)
+    assert app.run(app.Settings(state_dir=tmp_path / 'reply', prewarm=True, captcha_prefetch=True),
+                   environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+                   clock=lambda: now[0], sleep=lambda s: (now.__setitem__(0, now[0] + max(s, 0.0)), time.sleep(.005)),
+                   recognize=lambda _: '1234',
+                   stop=lambda: now[0] >= t1 + 40.0) == 130
+    assert school.submitted == ['one']
+    post_submit_heads = [rel for rel in main_heads if rel > 0]
+    # Submit replied around T1+0.1..0.2s, so next keepalive must wait ~30s, never firing in (0, 20s).
+    assert post_submit_heads and all(rel >= 29.0 for rel in post_submit_heads)
+
+    # Case 2: request_not_sent=True on submit does NOT reset main keepalive timer.
+    school2 = School()
+    school2.activities = [
+        lecture('one', YYKSSJ='2026-10-18 19:00:00', YYJSSJ='2026-10-19 12:00:00', SFKSYY=0),
+        lecture('two', KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00',
+                YYKSSJ='2026-10-18 19:10:00', YYJSSJ='2026-10-19 12:00:00', SFKSYY=0),
+    ]
+    main_heads2 = []
+    submit_failed = [False]
+    now2 = [t1 - 40.0]
+
+    def track_main_heads2(client, endpoint, *, method='POST', **kwargs):
+        if client.request_role == 'main' and method == 'HEAD':
+            main_heads2.append(round(now2[0] - t1, 2))
+            if -12.0 <= now2[0] - t1 <= 0.0:
+                raise RemoteError('connect_timeout', request_not_sent=True)
+        return original_business(client, endpoint, method=method, **kwargs)
+
+    def route2(self, method, url, **kwargs):
+        if url.endswith('addReservation.do'):
+            submit_failed[0] = True
+            school2.activities = [{**school2.activities[0], 'YY_WID': 'booked'}, school2.activities[-1]]
+            raise requests.ConnectTimeout('unsent connect failure')
+        return school2.request(method, url, **kwargs)
+
+    def advance2(seconds):
+        now2[0] += max(seconds, 0.0)
+        time.sleep(.005)
+
+    monkeypatch.setattr(app.Client, 'business', track_main_heads2)
+    monkeypatch.setattr(requests.Session, 'request', route2)
+    assert app.run(app.Settings(state_dir=tmp_path / 'unsent', prewarm=True, captcha_prefetch=True),
+                   environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+                   clock=lambda: now2[0], sleep=advance2, recognize=lambda _: '1234',
+                   stop=lambda: any(rel > 0 for rel in main_heads2) or now2[0] >= t1 + 10.0) == 130
+    assert any(0 < rel < 10.0 for rel in main_heads2)
+
+
+def test_initial_post_login_snapshot_wait_uses_short_interval_then_restores_normal(tmp_path, monkeypatch):
+    from test_app import FakeHistoryPoller, FakePoller
+    school = School()
+    school.activities = [lecture(SFKSYY=0)]
+    for key, value in dict(instances=[], next_rows=list(school.activities), rows_override=None,
+                           at_offset=0.0, next_error=None, persistent_error=None,
+                           next_wake_once=False, on_timeout=None, error_retry_after=0.0,
+                           error_server_directed=False, publish_on_start=False, withhold=True).items():
+        monkeypatch.setattr(FakePoller, key, value)
+    for key, value in dict(rows=[], error=None, reason=None, retry_after=0.0, server_directed=False).items():
+        monkeypatch.setattr(FakeHistoryPoller, key, value)
+    monkeypatch.setattr(app, 'ActivityPoller', FakePoller)
+    monkeypatch.setattr(app, 'new_history_poller', FakeHistoryPoller)
+    FakePoller.instances.clear()
+    FakeHistoryPoller.instances.clear()
+    monkeypatch.setattr(
+        app.random, 'uniform',
+        lambda low, high: 30.0 if high >= 25.0 else 5.0 if high >= 5.0 else .3 if high >= .2 else .05)
+    now = [1000.0]
+    waits = []
+    requests_at_start = [None]
+
+    def wait(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+        if len(waits) == 1:
+            requests_at_start[0] = len(school.requests)
+        if len(waits) == 2:
+            # No extra school requests issued while waiting for initial snapshot.
+            assert len(school.requests) == requests_at_start[0]
+            FakePoller.withhold = False
+            FakePoller.instances[-1].poll()
+        if len(waits) >= 4:
+            raise KeyboardInterrupt
+
+    assert app.run(app.Settings(state_dir=tmp_path), session=school,
+                   environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+                   clock=lambda: now[0], sleep=wait, recognize=lambda _: '1234') == 130
+    # First 2 waits while initial snapshot is pending use 0.2-0.5s (mocked 0.3s); after snapshot, normal 5.0s resumes.
+    assert waits[:2] == [pytest.approx(0.3), pytest.approx(0.3)]
+    assert waits[-1] == pytest.approx(5.0)
+
 
 

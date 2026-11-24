@@ -20,6 +20,14 @@ if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout !== 'functi
 
 /* 管理台单页：左侧账号侧栏 + 主区固定网格（状态栏、配置、运行记录、活动、我的活动、接口响应）。
    全部区域随选中账号一起刷新；接口响应的展开状态跨 2 秒刷新保持。 */
+const APP_TITLE = '东南大学素养讲座预约控制台';
+const DATE_TIME_FMT = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
+const CLOCK_FMT = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
 const $ = id => document.getElementById(id);
 
 const SCHOOL_ENDPOINTS = ['queryActivityList.do', 'queryMyActivityList.do', 'vcode.do', 'addReservation.do'];
@@ -96,11 +104,14 @@ let draftRevision = 0;
 let refreshTimer;
 let refreshVersion = 0;
 let confirmResolve = null;
+let lastConnectionState = 'init';
+const busyActions = new Set();
 
 /* 弹框只在用户主动关闭后保持安静；切回该账号时清空记录，弹框会再次出现。 */
 const dismissedChallenges = new Map();
 let challengeShownKey = '';
 let challengeBusy = false;
+let pendingSmsStatusAccount = '';
 /* 点“发送短信”会消耗当前提示并由后端重新弹出一条新提示；短暂保留弹框避免闪烁。 */
 let challengeGrace = { id: '', until: 0 };
 
@@ -115,20 +126,11 @@ function node(tag, className, text) {
 }
 
 function timestamp(value) {
-  return value
-    ? new Date(value * 1000).toLocaleString('zh-CN', {
-        timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
-        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-      })
-    : '暂无';
+  return value ? DATE_TIME_FMT.format(value * 1000) : '暂无';
 }
 
 function clockTime(value) {
-  return numberOrNull(value) === null
-    ? '暂无'
-    : new Date(value * 1000).toLocaleTimeString('zh-CN', {
-        timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-      });
+  return numberOrNull(value) === null ? '暂无' : CLOCK_FMT.format(value * 1000);
 }
 
 function category(value) {
@@ -166,12 +168,96 @@ function phase(account) {
   return '已停止';
 }
 
-function toast(text) {
-  $('toast').textContent = text;
-  $('toast').hidden = false;
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { $('toast').hidden = true; }, 5500);
+const HAS_POPOVER = Object.hasOwn(HTMLElement.prototype, 'popover');
+const HAS_ARIA_NOTIFY = typeof document.ariaNotify === 'function';
+if (HAS_ARIA_NOTIFY) {
+  $('toast-message').removeAttribute('role');
+  $('toast-message').removeAttribute('aria-live');
 }
+let toastTimer = null;
+let toastPriorFocus = null;
+let toastHovered = false;
+let toastFocused = false;
+let toastRestoreFocus = false;
+
+function isToastOpen() {
+  const box = $('toast');
+  return HAS_POPOVER ? box.matches(':popover-open') : box.dataset.open === 'true';
+}
+
+function hideToast() {
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  toastHovered = false;
+  toastFocused = false;
+  const box = $('toast');
+  const focusInside = box.contains(document.activeElement);
+  if (HAS_POPOVER && isToastOpen()) box.hidePopover();
+  delete box.dataset.open;
+  const prior = toastPriorFocus;
+  toastPriorFocus = null;
+  if (focusInside && prior?.isConnected && typeof prior.focus === 'function') prior.focus();
+}
+
+function scheduleToastHide() {
+  clearTimeout(toastTimer);
+  if (!isToastOpen() || toastHovered || toastFocused) return;
+  toastTimer = setTimeout(hideToast, 5500);
+}
+
+function toast(text) {
+  if ($('challenge-dialog')?.open || $('confirm-dialog')?.open) return;
+  const box = $('toast');
+  if (!isToastOpen()) {
+    toastPriorFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  $('toast-message').textContent = text;
+  if (HAS_POPOVER) {
+    if (!isToastOpen()) box.showPopover();
+  } else {
+    box.dataset.open = 'true';
+  }
+  if (HAS_ARIA_NOTIFY) document.ariaNotify(text);
+  scheduleToastHide();
+}
+
+$('toast').addEventListener('mouseenter', () => {
+  toastHovered = true;
+  clearTimeout(toastTimer);
+});
+$('toast').addEventListener('mouseleave', () => {
+  toastHovered = false;
+  scheduleToastHide();
+});
+$('toast').addEventListener('focusin', () => {
+  toastFocused = true;
+  clearTimeout(toastTimer);
+});
+$('toast').addEventListener('focusout', event => {
+  if (!$('toast').contains(event.relatedTarget)) {
+    toastFocused = false;
+    scheduleToastHide();
+  }
+});
+$('toast').addEventListener('beforetoggle', event => {
+  if (event.newState === 'closed') toastRestoreFocus = $('toast').contains(document.activeElement);
+});
+$('toast').addEventListener('toggle', event => {
+  if (event.newState === 'closed') {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    toastHovered = false;
+    toastFocused = false;
+    delete $('toast').dataset.open;
+    const prior = toastPriorFocus;
+    toastPriorFocus = null;
+    if (toastRestoreFocus && prior?.isConnected && typeof prior.focus === 'function') prior.focus();
+    toastRestoreFocus = false;
+  }
+});
+$('toast-close').addEventListener('click', () => {
+  if (!HAS_POPOVER) hideToast();
+});
 
 /* ---------- 通用对话框 ---------- */
 
@@ -184,8 +270,6 @@ function confirmChoice(message) {
   confirmResolve = resolve;
   return promise;
 }
-$('confirm-accept').addEventListener('click', () => $('confirm-dialog').close('yes'));
-$('confirm-cancel').addEventListener('click', () => $('confirm-dialog').close('no'));
 $('confirm-dialog').addEventListener('cancel', () => { $('confirm-dialog').returnValue = 'no'; });
 $('confirm-dialog').addEventListener('close', () => {
   const dialog = $('confirm-dialog');
@@ -249,16 +333,21 @@ async function api(path, method = 'GET', data) {
 /* ---------- 账号表单 ---------- */
 
 function buildChoices() {
-  [['category-options', metadata.categories, 'categories'], ['campus-options', metadata.campuses, 'campuses']].forEach(([id, values, name]) => {
-    $(id).replaceChildren();
-    values.forEach(value => {
-      const label = node('label');
+  [['category-options', metadata.categories, 'categories'], ['campus-options', metadata.campuses, 'campuses']].forEach(([containerId, values, name]) => {
+    $(containerId).replaceChildren();
+    values.forEach((value, index) => {
+      const item = node('div', 'check-item');
+      const id = `choice-${name}-${index}`;
       const input = node('input');
       input.type = 'checkbox';
+      input.id = id;
       input.name = name;
       input.value = value;
-      label.append(input, document.createTextNode(category(value)));
-      $(id).append(label);
+      const label = node('label');
+      label.htmlFor = id;
+      label.textContent = category(value);
+      item.append(input, label);
+      $(containerId).append(item);
     });
   });
 }
@@ -399,7 +488,9 @@ function renderRuntime() {
   const account = current();
   const health = account?.health ?? {};
   const progress = health.progress;
-  $('detail-name').textContent = account?.name ?? (dirty && !creating ? '账号已删除' : '新增账号');
+  const heading = account?.name ?? (dirty && !creating ? '账号已删除' : '新增账号');
+  $('detail-name').textContent = heading;
+  if (!$('dashboard').hidden) document.title = `${heading} · ${APP_TITLE}`;
   $('detail-sub').textContent = account ? `账号 · 尾号 ${account.username.slice(-4)}` : '选择账号查看运行状态';
   $('detail-state').textContent = account ? phase(account) : '等待配置';
   $('detail-state').className = 'badge ' + (account && attention(account) ? 'attention' : account?.running ? 'running' : '');
@@ -448,12 +539,14 @@ function renderRuntime() {
   else if (account?.status === 'done') hint = '参考目标已达成，账号仍会按规则继续运行。';
   $('account-hint').textContent = hint;
 
+  const busy = name => !!account && busyActions.has(`${account.id}:${name}`);
+  const deleting = busy('delete');
   $('start-button').disabled = !account || account.supervisor_healthy === false || account.running
-    || account.desired || account.deleting;
+    || account.desired || account.deleting || deleting || busy('start');
   $('stop-button').disabled = !account || account.external_running || (!account.running && !account.desired)
-    || account.stopping;
-  $('test-mail-button').disabled = !account?.mail_enabled;
-  $('delete-button').disabled = !account || Boolean(account.external_running) || Boolean(account.stopping);
+    || account.stopping || deleting || busy('stop');
+  $('test-mail-button').disabled = !account?.mail_enabled || deleting || busy('test-mail');
+  $('delete-button').disabled = !account || Boolean(account.external_running) || Boolean(account.stopping) || deleting;
 }
 
 /* ---------- 运行记录 ---------- */
@@ -663,9 +756,9 @@ function renderResponses() {
   restoreResponseScroll(scroll);
 }
 
-/* 验证码接口的正文里可能带 data:image/... 的图片，保留图片并仍可展开原始 JSON。 */
+/* 验证码接口的正文里可能带 data:image/... 的图片，保留常见位图并在确认后仍可展开原始 JSON。 */
 function findDataUrl(value, depth = 0) {
-  if (typeof value === 'string') return value.startsWith('data:image/') ? value : null;
+  if (typeof value === 'string') return /^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(value) ? value : null;
   if (!value || typeof value !== 'object' || depth > 3) return null;
   for (const key of Object.keys(value)) {
     const found = findDataUrl(value[key], depth + 1);
@@ -828,7 +921,11 @@ function syncChallenge() {
   }
   if ($('confirm-dialog').open) return;
   fillChallenge(account, challenge);
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+    if (challenge.kind === 'sms') $('sms-code').focus();
+    else $('answer-button').focus();
+  }
 }
 
 function fillChallenge(account, challenge) {
@@ -836,11 +933,18 @@ function fillChallenge(account, challenge) {
   if (challengeShownKey === key) return;
   challengeShownKey = key;
   $('sms-code').value = '';
+  $('sms-code').removeAttribute('aria-invalid');
   $('challenge-error').textContent = '';
   const sms = challenge.kind === 'sms';
+  if (pendingSmsStatusAccount === account.id && sms) {
+    pendingSmsStatusAccount = '';
+  } else {
+    pendingSmsStatusAccount = '';
+    $('challenge-status').textContent = '';
+  }
   $('challenge-label').textContent = challenge.label || (sms ? '请输入手机收到的六位短信验证码。' : '');
   $('send-sms').hidden = !sms;
-  $('sms-label').hidden = !sms;
+  $('sms-field').hidden = !sms;
   $('sms-code').required = sms;
   $('answer-button').textContent = sms ? '验证并继续' : '已处理，重新检查';
   setChallengeBusy(false);
@@ -857,6 +961,9 @@ function closeChallengeDialog() {
   const dialog = $('challenge-dialog');
   if (dialog.open) dialog.close();
   challengeShownKey = '';
+  pendingSmsStatusAccount = '';
+  $('challenge-status').textContent = '';
+  $('sms-code').removeAttribute('aria-invalid');
 }
 
 function dismissChallenge() {
@@ -867,6 +974,8 @@ function dismissChallenge() {
 }
 
 function challengeError(error) {
+  pendingSmsStatusAccount = '';
+  $('challenge-status').textContent = '';
   $('challenge-error').textContent = error.code === 'challenge_expired'
     ? '认证提示已更新，正在刷新，请使用新的提示。'
     : error.message;
@@ -878,6 +987,8 @@ async function requestSms() {
   const challenge = account?.challenge;
   if (!account || !challenge || challengeBusy) return;
   $('challenge-error').textContent = '';
+  $('challenge-status').textContent = '';
+  pendingSmsStatusAccount = '';
   setChallengeBusy(true);
   try {
     try {
@@ -887,7 +998,8 @@ async function requestSms() {
       if (error.status !== 404 && error.status !== 405) throw error;
       await api(`accounts/${account.id}/answer`, 'POST', { challenge: challenge.id, answer: 'send' });
     }
-    toast('已请求发送短信，请查看手机。');
+    pendingSmsStatusAccount = account.id;
+    $('challenge-status').textContent = '已请求发送短信，请查看手机。';
     challengeGrace = { id: account.id, until: Date.now() + 10000 };
     await refresh();
   } catch (error) {
@@ -905,10 +1017,14 @@ async function submitChallenge() {
   const value = sms ? $('sms-code').value.trim() : '';
   if (sms && !/^[0-9]{6}$/.test(value)) {
     $('challenge-error').textContent = '请输入六位数字验证码。';
+    $('sms-code').setAttribute('aria-invalid', 'true');
     $('sms-code').focus();
     return;
   }
+  $('sms-code').removeAttribute('aria-invalid');
   $('challenge-error').textContent = '';
+  $('challenge-status').textContent = '';
+  pendingSmsStatusAccount = '';
   setChallengeBusy(true);
   try {
     await api(`accounts/${account.id}/answer`, 'POST', { challenge: challenge.id, answer: value });
@@ -939,22 +1055,31 @@ $('open-challenge').addEventListener('click', () => {
 $('sms-code').addEventListener('input', event => {
   const input = event.currentTarget;
   input.value = input.value.replace(/\D/g, '').slice(0, 6);
+  if (input.getAttribute('aria-invalid') === 'true' && (/^[0-9]{6}$/.test(input.value) || !input.value)) {
+    input.removeAttribute('aria-invalid');
+    $('challenge-error').textContent = '';
+  }
 });
 
 /* ---------- 登录与轮询 ---------- */
 
 function resetWorkspace() {
+  hideToast();
   if ($('challenge-dialog').open) closeChallengeDialog();
   if ($('confirm-dialog').open) $('confirm-dialog').close('no');
   records = [];
   for (const { button } of accountCards.values()) button.remove();
   accountCards.clear();
+  busyActions.clear();
   selected = null;
   creating = false;
   dirty = false;
   draftFor = '';
+  lastConnectionState = 'init';
+  $('connection-alert').textContent = '';
   dismissedChallenges.clear();
   challengeShownKey = '';
+  pendingSmsStatusAccount = '';
   Object.keys(sectionCache).forEach(key => { sectionCache[key] = null; });
   responseViews.clear();
   responseAccount = '';
@@ -967,6 +1092,7 @@ function showLogin(message = '') {
   clearTimeout(refreshTimer);
   refreshVersion++;
   resetWorkspace();
+  document.title = `登录 · ${APP_TITLE}`;
   $('dashboard').hidden = true;
   $('user-tools').hidden = true;
   $('login-view').hidden = false;
@@ -989,24 +1115,35 @@ async function refresh() {
     }
     render();
     const unhealthy = records.some(account => account.supervisor_healthy === false);
-    const statusEl = $('connection-status');
-    if (unhealthy) statusEl.setAttribute('role', 'status');
-    else statusEl.removeAttribute('role');
-    statusEl.textContent = unhealthy
+    const nextState = unhealthy ? 'unhealthy' : 'ok';
+    $('connection-status').textContent = unhealthy
       ? '管理器异常，请检查服务器后重启服务'
-      : '状态更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      : '状态更新于 ' + CLOCK_FMT.format(Date.now());
+    if (nextState !== lastConnectionState) {
+      if (nextState === 'unhealthy') $('connection-alert').textContent = '管理器异常，请检查服务器后重启服务';
+      else if (lastConnectionState === 'offline' || lastConnectionState === 'unhealthy') $('connection-alert').textContent = '连接已恢复';
+      lastConnectionState = nextState;
+    }
   } catch (error) {
     if (version !== refreshVersion || !admin) return;
     if (error.status === 401) {
       showLogin(errors.authentication_required);
       return;
     }
-    const statusEl = $('connection-status');
-    statusEl.setAttribute('role', 'status');
-    statusEl.textContent = '连接暂时中断，正在重试';
+    $('connection-status').textContent = '连接暂时中断，正在重试';
+    if (lastConnectionState !== 'offline') {
+      $('connection-alert').textContent = '连接暂时中断，正在重试';
+      lastConnectionState = 'offline';
+    }
   }
-  if (admin && version === refreshVersion) refreshTimer = setTimeout(refresh, 2000);
+  if (admin && version === refreshVersion && !document.hidden) refreshTimer = setTimeout(refresh, 2000);
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!admin) return;
+  if (document.hidden) clearTimeout(refreshTimer);
+  else refresh();
+});
 
 async function enter(session) {
   admin = session;
@@ -1114,6 +1251,10 @@ $('reload-config').addEventListener('click', async () => {
 async function action(name) {
   const account = current();
   if (!account) return;
+  const key = `${account.id}:${name}`;
+  if (busyActions.has(key)) return;
+  busyActions.add(key);
+  renderRuntime();
   const messages = {
     start: '账号已启动。', stop: '账号已停止。',
     'test-mail': '测试邮件已被 SMTP 接受，请检查收件箱。',
@@ -1124,6 +1265,9 @@ async function action(name) {
     await refresh();
   } catch (error) {
     toast(error.message);
+  } finally {
+    busyActions.delete(key);
+    renderRuntime();
   }
 }
 $('start-button').addEventListener('click', () => action('start'));
@@ -1133,8 +1277,12 @@ $('test-mail-button').addEventListener('click', () => action('test-mail'));
 $('delete-button').addEventListener('click', async () => {
   const account = current();
   if (!account) return;
+  const key = `${account.id}:delete`;
+  if (busyActions.has(key)) return;
   const extra = dirty ? ' 此账号还有未保存的修改。' : '';
   if (!await confirmChoice(`删除“${account.name}”的本地凭据、配置和记录？学校已有预约不会取消。${extra}`)) return;
+  busyActions.add(key);
+  renderRuntime();
   try {
     await api('accounts/' + account.id, 'DELETE');
     dismissedChallenges.delete(account.id);
@@ -1144,6 +1292,9 @@ $('delete-button').addEventListener('click', async () => {
     await refresh();
   } catch (error) {
     toast(error.message);
+  } finally {
+    busyActions.delete(key);
+    renderRuntime();
   }
 });
 

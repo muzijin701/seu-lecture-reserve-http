@@ -305,3 +305,69 @@ def test_disabled_mail_read_only_and_goal_completed_tasks_do_not_mail(tmp_path, 
     assert 'last_report_at' not in saved and saved['health']['last_mail_event'] == 'none'
 
 
+@pytest.mark.parametrize('mail_fails', [False, True])
+def test_success_mail_updates_health_with_completion_time_without_sending_checkpoint(tmp_path, monkeypatch, mail_fails):
+    import seu_reserve.app as app_module
+    now = [1000.0]
+    done = __import__('threading').Event()
+
+    class TimedSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def login(self, username, password):
+            pass
+        def send_message(self, message):
+            now[0] += 0.8
+            if mail_fails:
+                raise TimeoutError('SECRET SMTP timeout')
+
+    orig_publish = app_module.MailWorker._publish
+
+    def record_publish(self, result):
+        orig_publish(self, result)
+        if result.status in ('accepted', 'failed'):
+            done.set()
+
+    monkeypatch.setattr('smtplib.SMTP_SSL', TimedSMTP)
+    monkeypatch.setattr(app_module.MailWorker, '_publish', record_publish)
+    saved_mail_statuses = []
+    orig_save = app_module.Task.save
+
+    def record_saves(self):
+        health = self.data.get('health')
+        if isinstance(health, dict) and health.get('last_mail_event') == 'reservation_succeeded':
+            saved_mail_statuses.append(health.get('mail_status'))
+        return orig_save(self)
+
+    monkeypatch.setattr(app_module.Task, 'save', record_saves)
+    school = School()
+    school.activities = [lecture()]
+
+    # Run two scans after completion so flush_mail() consumes the MailResult at 1005.0 before exit.
+    flushes = [0]
+
+    def wait_after_flush(seconds):
+        assert done.wait(2.0)
+        now[0] = 1005.0
+        flushes[0] += 1
+        if flushes[0] >= 2:
+            raise KeyboardInterrupt
+
+    assert run(Settings(state_dir=tmp_path, mail_success=True), session=school,
+               environ=MAIL, background_poller=False, sleep=wait_after_flush,
+               clock=lambda: now[0], prompt=interrupted, recognize=lambda _: '1234') == 130
+    health = json.loads((tmp_path / 'task.json').read_text())['health']
+    expected = 'failed' if mail_fails else 'accepted'
+    assert health['mail_status'] == expected
+    assert health['last_mail_status'] == expected
+    assert health['last_mail_event'] == 'reservation_succeeded'
+    assert health['last_mail_error'] == ('timeout' if mail_fails else 'none')
+    assert health['last_mail_at'] == pytest.approx(1000.8)
+    assert 'sending' not in saved_mail_statuses
+
+
+

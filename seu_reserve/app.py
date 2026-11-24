@@ -56,7 +56,10 @@ OPENING_QUERY_TIMEOUT = REQUEST_TIMEOUT
 OPENING_BACKGROUND_TIMEOUT = REQUEST_TIMEOUT
 HISTORY_TIMEOUT = REQUEST_TIMEOUT
 KEEPALIVE_INTERVAL = 30.0
+KEEPALIVE_INTERVAL_BOUNDS = (25.0, 35.0)
+KEEPALIVE_START_LEAD_SECONDS = 30 * 60.0
 KEEPALIVE_STOP_LEAD_SECONDS = 30.0
+INITIAL_SNAPSHOT_WAIT_BOUNDS = (0.2, 0.5)
 HISTORY_LIST_REFRESH_AFTER = 0.5
 # A concurrent local reader can briefly block the Windows state replace; report such a transient
 # health-save failure at most once a minute instead of on every scan.
@@ -606,6 +609,8 @@ def run(settings: Settings, *, session: Any = None,
     history_poller: ActivityPoller | None = None
     history_client: Client | None = None
     main_keepalive_started: float | None = None
+    main_keepalive_delay: float = KEEPALIVE_INTERVAL
+    history_keepalive_delay: float = KEEPALIVE_INTERVAL
     pending_prefetch_opening: float | None = None
     prewarmed_openings: set[float] = set()
     main_warmed_openings: set[float] = set()
@@ -889,7 +894,8 @@ def run(settings: Settings, *, session: Any = None,
         for result in mail_worker.results():
             if result.track:
                 health(mail_status=result.status, last_mail_status=result.status,
-                       last_mail_at=clock(), last_mail_event=result.event,
+                       last_mail_at=result.at if result.at is not None else clock(),
+                       last_mail_event=result.event,
                        last_mail_error=result.reason, last_mail_duration_seconds=result.duration)
             if result.status == 'failed':
                 record('notification_failed reason=' + result.reason)
@@ -905,18 +911,21 @@ def run(settings: Settings, *, session: Any = None,
             # its timestamp) is immutable while the single sender thread only performs SMTP I/O.
             mail_worker = MailWorker(
                 (lambda ev, details, at: smtp(ev, details, at=at)) if smtp is not None
-                else (lambda ev, details, at: sender(ev)), functools.partial(work_updated.set, 'mail'))
-    def send_mail(event: str, *, details: str | None = None, track: bool = True) -> None:
+                else (lambda ev, details, at: sender(ev)),
+                functools.partial(work_updated.set, 'mail'),
+                clock=clock)
+    def send_mail(event: str, *, details: str | None = None, track: bool = True,
+                  track_sending: bool = True) -> None:
         if notify is None:
             return
         start_mail_worker()
         assert mail_worker is not None
         if details is None:
             details = notification_details(event) if mailer is not None else ''
-        if track:
+        if track and track_sending:
             health(mail_status='sending', last_mail_status='sending', last_mail_error='none',
                    last_mail_at=clock(), last_mail_event=event, last_mail_duration_seconds=None)
-        mail_worker.submit(event, details, track=track, at=clock())
+        mail_worker.submit(event, details, track=track, track_sending=track_sending, at=clock())
 
     def emit(event: str, *, details: str | None = None) -> None:
         record(event)
@@ -924,9 +933,9 @@ def run(settings: Settings, *, session: Any = None,
             return
         if event == 'reservation_succeeded':
             # Success is not a deduplicated major alert: each confirmed reservation may notify.
-            # It is sent from a worker thread; scanning must not wait for SMTP.
+            # Track completion without an urgent pre-send checkpoint so fast opening stays light.
             if settings.mail_success and notify is not None:
-                send_mail(event, details=details, track=False)
+                send_mail(event, details=details, track=True, track_sending=False)
             return
         if event not in MAJOR_MAIL_EVENTS:
             return
@@ -1166,12 +1175,21 @@ def run(settings: Settings, *, session: Any = None,
             return candidates_seen or any(
                 item.get('reason') == 'candidate' for item in targets.values())
 
+        def keepalive_delay() -> float:
+            return random.uniform(*KEEPALIVE_INTERVAL_BOUNDS)
+
+        def mark_main_alive(at: float) -> None:
+            nonlocal main_keepalive_started, main_keepalive_delay
+            main_keepalive_started = at
+            main_keepalive_delay = keepalive_delay()
+
         def keepalive_active(now: float) -> bool:
             openings = known_openings
             if has_active_candidate() or opening_intervals(openings, now) is not None:
                 return False
             start = min((s for s, _ in openings if s > now), default=None)
-            return start is not None and now < start - KEEPALIVE_STOP_LEAD_SECONDS
+            return (start is not None
+                    and start - KEEPALIVE_START_LEAD_SECONDS <= now < start - KEEPALIVE_STOP_LEAD_SECONDS)
 
         def captcha_mode() -> str:
             if has_active_candidate():
@@ -1185,14 +1203,14 @@ def run(settings: Settings, *, session: Any = None,
                    for start, end in openings):
                 return 'active'
             start = min((s for s, _ in openings if s > now), default=None)
-            if start is None:
+            if start is None or now < start - KEEPALIVE_START_LEAD_SECONDS:
                 return 'idle'
             if now < start - KEEPALIVE_STOP_LEAD_SECONDS:
                 return 'keepalive'
             return 'pre_fast_quiet'
 
         def history_keepalive_interval() -> float | None:
-            return KEEPALIVE_INTERVAL if keepalive_active(clock()) else None
+            return history_keepalive_delay if keepalive_active(clock()) else None
 
         def background_client(reader: str) -> Client:
             clone = client.clone_readonly()
@@ -1200,16 +1218,21 @@ def run(settings: Settings, *, session: Any = None,
             return clone
 
         def background_read(reader: str, clone: Client) -> list[dict[str, Any]]:
+            nonlocal history_keepalive_delay
             clone.timeout = REQUEST_TIMEOUT
             if reader == 'activities':
                 return clone.activities()
-            rows = clone.mine()
-            invalid = background_history_usable(rows, clock())
-            if invalid is not None:
-                raise RemoteError(invalid)
-            return rows
+            try:
+                rows = clone.mine()
+                invalid = background_history_usable(rows, clock())
+                if invalid is not None:
+                    raise RemoteError(invalid)
+                return rows
+            finally:
+                history_keepalive_delay = keepalive_delay()
 
         def history_keepalive(clone: Client) -> None:
+            nonlocal history_keepalive_delay
             clone.timeout = REQUEST_TIMEOUT
             started = clock()
             try:
@@ -1225,6 +1248,8 @@ def run(settings: Settings, *, session: Any = None,
                 diagnostic('history_session_kept_alive',
                            seconds=round(max(0.0, clock() - started), 3),
                            connect_seconds=clone.last_connect_seconds)
+            finally:
+                history_keepalive_delay = keepalive_delay()
 
         def submission_timeout() -> float:
             return REQUEST_TIMEOUT
@@ -1314,7 +1339,7 @@ def run(settings: Settings, *, session: Any = None,
 
         def sync_history_poller() -> None:
             """Keep one history owner alive while authenticated (login/T-9/receipt events)."""
-            nonlocal history_poller, history_client
+            nonlocal history_poller, history_client, history_keepalive_delay
             if not background_poller or check_only or not authenticated:
                 stop_history_poller()
                 return
@@ -1333,6 +1358,7 @@ def run(settings: Settings, *, session: Any = None,
                 stop_history_poller()
                 return
             session = getattr(history_client, 'session', None)
+            history_keepalive_delay = keepalive_delay()
             history_poller = new_history_poller(functools.partial(background_read, 'history', history_client),
                                                 interval=None,
                                                 clock=clock,
@@ -1591,7 +1617,7 @@ def run(settings: Settings, *, session: Any = None,
                                            on_update=None,
                                            on_exit=functools.partial(close_session, owner.session),
                                            mode=captcha_mode, keepalive=keepalive,
-                                           keepalive_interval=KEEPALIVE_INTERVAL)
+                                           keepalive_interval=keepalive_delay)
 
         def valid_captcha(code: str) -> bool:
             return bool(code) and code.isascii() and code.isalnum() and len(code) <= 16
@@ -1713,16 +1739,15 @@ def run(settings: Settings, *, session: Any = None,
             return wake
 
         def keep_main_alive() -> None:
-            """Periodic HEAD keepalive on the main session before T-30s (time-driven, 1 attempt)."""
-            nonlocal main_keepalive_started
+            """Periodic HEAD keepalive on the main session in [T-30m, T-30s) (time-driven, 1 attempt)."""
             if not settings.prewarm or not background_poller or (preparation is not None and captcha_client is None):
                 return
             started = clock()
             if not keepalive_active(started):
                 return
-            if main_keepalive_started is not None and started - main_keepalive_started < KEEPALIVE_INTERVAL:
+            if main_keepalive_started is not None and started - main_keepalive_started < main_keepalive_delay:
                 return
-            main_keepalive_started = started
+            mark_main_alive(started)
             saved_timeout = client.timeout
             client.timeout = REQUEST_TIMEOUT
             try:
@@ -1762,6 +1787,7 @@ def run(settings: Settings, *, session: Any = None,
                         diagnostic('main_session_warm_failed', reason=str(exc), attempt=attempt,
                                    seconds=round(max(0.0, clock() - started), 3))
                     else:
+                        mark_main_alive(clock())
                         diagnostic('main_session_warmed', attempt=attempt,
                                    seconds=round(max(0.0, clock() - started), 3),
                                    connect_seconds=client.last_connect_seconds)
@@ -1780,7 +1806,7 @@ def run(settings: Settings, *, session: Any = None,
             if (settings.prewarm and background_poller and start is not None
                     and main_keepalive_started is not None
                     and keepalive_active(now)):
-                next_keepalive = main_keepalive_started + KEEPALIVE_INTERVAL
+                next_keepalive = main_keepalive_started + main_keepalive_delay
                 if next_keepalive < start - KEEPALIVE_STOP_LEAD_SECONDS:
                     wake = next_keepalive if wake is None else min(wake, next_keepalive)
             if (settings.prewarm and background_poller and start is not None
@@ -2063,6 +2089,7 @@ def run(settings: Settings, *, session: Any = None,
                         if exc.request_not_sent:
                             code_unsent = True
                     else:
+                        mark_main_alive(clock())
                         step_recovered()
                         success = (type(reply.get('code')) in (int, float, str)
                                    and reply['code'] in (0, '0')
@@ -2104,6 +2131,8 @@ def run(settings: Settings, *, session: Any = None,
                             known_targets = {key: value for key, value in known_targets.items()
                                              if key != lecture.wid}
                             known_openings = sorted(set(opening_windows(list(known_targets.values()))))[:128]
+                            if not any(item.get('reason') == 'candidate' for item in known_targets.values()):
+                                candidates_seen = False
                         elif captcha_wrong and captcha_source == 'prefetch':
                             diagnostic('captcha_prefetch_rejected', attempt=1)
                     finally:
@@ -2143,6 +2172,10 @@ def run(settings: Settings, *, session: Any = None,
                 raise
             except QueryInFlight:
                 delay = reader_wait_seconds()
+                if (authenticated and background_poller
+                        and (history is None or activity_poller is None
+                             or activity_poller.snapshot() is None)):
+                    delay = min(delay, random.uniform(*INITIAL_SNAPSHOT_WAIT_BOUNDS))
                 health(phase='waiting',
                        next_check_at=clock() + delay)
                 pause_for_update(delay, wake_at=wake_at)

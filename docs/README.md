@@ -45,6 +45,7 @@
 | [11 月 15 日](acceptance/server-opening-runs.md#2026-11-15) | 双账号各连约两场，四笔首发成功，均复用连接 |
 | [11 月 16 日](acceptance/server-opening-runs.md#2026-11-16) | `5e4c82e` 双账号同场首发成功 |
 | [11 月 19 日](acceptance/server-opening-runs.md#2026-11-19) | `5e4c82e` 双账号预热超时，唯一一次提交未发出 |
+| [11 月 24 日](acceptance/server-opening-runs.md#2026-11-24) | `f616985` 单账号两场首发命中，全程复用连接，0 次冷建连 |
 
 [11 月 21 日只读对照](acceptance/server-opening-runs.md#2026-11-21-只读对照)记录两版在原服务器直连学校的复测。
 
