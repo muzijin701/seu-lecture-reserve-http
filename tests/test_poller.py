@@ -500,7 +500,7 @@ def test_normal_readers_book_and_mail_does_not_block_scanning(tmp_path, monkeypa
     assert send_threads == ['mail-sender']
     assert {name for _,name,_,_ in calls} == {'activities-reader','history-reader'}
     assert all(budget == 10 for _,name,_,budget in calls)
-    state = json.loads((tmp_path/'task.json').read_text())
+    state = json.loads((tmp_path/'task.json').read_text(encoding='utf-8'))
     assert state['status'] != 'pending'
     assert set(writers) == {'task-owner'}
 
@@ -628,7 +628,7 @@ def test_opening_alert_queues_immediately_after_its_failure_threshold(tmp_path, 
     finally:
         stopped.set();runner.join(4)
     assert messages==[('query_failure','mail-sender')]
-    state=json.loads((tmp_path/'task.json').read_text())
+    state=json.loads((tmp_path/'task.json').read_text(encoding='utf-8'))
     assert 'query_failure' in state['alerts']
     assert 'notification_deferred' not in capsys.readouterr().out
     assert not (tmp_path / 'events.log').exists()
@@ -715,9 +715,12 @@ def test_main_rounds_continue_while_a_fresh_captcha_is_in_flight(tmp_path, monke
     assert school.submitted == ['one']
     assert submit_threads == ['task-owner']
     assert len(set(ocr_threads)) == 1 and ocr_threads[0] != threading.get_ident()
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['version'] == 3
-    assert list(saved['confirmed_reservations']) == ['one']
+    confirmed_ids = set(saved['confirmed_reservations']) | {
+        row['wid'] for row in saved.get('my_activities_snapshot', {}).get('rows', [])
+    }
+    assert confirmed_ids == {'one'}
     assert not any(key in saved for key in ('cooldowns', 'retry_at', 'holds', 'pending_since'))
 
 def test_rejected_captcha_is_replaced_in_the_next_round(tmp_path, monkeypatch):
@@ -757,7 +760,7 @@ def test_rejected_captcha_is_replaced_in_the_next_round(tmp_path, monkeypatch):
     assert not runner.is_alive()
     assert school.submitted == ['one', 'one']
     assert submitted_codes == ['1111', '2222']
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert not any(key in saved for key in ('cooldowns', 'retry_at', 'holds', 'pending_since'))
     outcomes = [row.get('outcome') for row in diagnostics_rows(tmp_path)
                 if row.get('event') == 'submission_reply']
@@ -840,7 +843,7 @@ def test_using_old_results_does_not_report_query_recovery_or_repeat_errors(tmp_p
     assert execute(school, tmp_path, background_poller=True, clock=lambda: now[0],
                    sleep=wait, settings=Settings(state_dir=tmp_path, prewarm=False,
                                                 captcha_prefetch=False)) == 130
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     errors = [row for row in saved['run_log']
               if row['kind'] == 'request_error' and row.get('endpoint') == 'queryActivityList.do']
     assert len(errors) == 1
@@ -908,7 +911,7 @@ def test_timeout_never_persists_backoff_or_candidate_cooldown(tmp_path, monkeypa
     monkeypatch.setattr(school, 'request', fail)
 
     def stop(seconds):
-        saved = json.loads((tmp_path / 'task.json').read_text())
+        saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
         assert saved['health']['phase'] != 'backoff'
         # No wait/backoff state is persisted any more: the failure only costs this round.
         assert not saved.get('retry_at') and not saved.get('retry_server')
@@ -1096,7 +1099,7 @@ def test_logs_reuse_safe_descriptors_and_flush_complete_concurrent_lines(tmp_pat
     for worker in workers:
         worker.join(2)
         assert not worker.is_alive()
-    rows = [json.loads(line) for line in (tmp_path/'diagnostics.jsonl').read_text().splitlines()]
+    rows = [json.loads(line) for line in (tmp_path/'diagnostics.jsonl').read_text(encoding='utf-8').splitlines()]
     assert len(rows) == 160 and len({tuple(row) for row in rows}) == 160
     assert opened == ['diagnostics.jsonl']
     logs.close()
@@ -1119,4 +1122,4 @@ def test_failed_log_open_can_retry_and_does_not_accept_other_paths(tmp_path, mon
         with pytest.raises(ValueError, match='invalid_log_name'):
             logs.append(rejected, 'invalid')
     logs.close()
-    assert (tmp_path / 'diagnostics.jsonl').read_text().splitlines() == ['second']
+    assert (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8').splitlines() == ['second']

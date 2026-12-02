@@ -1076,7 +1076,7 @@ def test_absolute_wait_subtracts_time_spent_flushing_the_checkpoint(tmp_path, mo
         return result
     monkeypatch.setattr(app.Task,'save',save)
     def sleep(seconds):
-        checkpoint = json.loads((tmp_path/'task.json').read_text())
+        checkpoint = json.loads((tmp_path/'task.json').read_text(encoding='utf-8'))
         assert seconds <= checkpoint['health']['next_check_at'] - now[0] + .00001
         raise KeyboardInterrupt
     assert execute(school,tmp_path,clock=lambda:now[0],monotonic=lambda:now[0],sleep=sleep)==130
@@ -1156,7 +1156,7 @@ def test_stop_interrupts_the_round_wait_without_sending_more_requests(tmp_path, 
 
         def waiting():
             try:
-                phase = json.loads(path.read_text()).get('health', {}).get('phase')
+                phase = json.loads(path.read_text(encoding='utf-8')).get('health', {}).get('phase')
             except (FileNotFoundError, PermissionError):
                 return False
             return phase in ('waiting', 'activities', 'my_activities')
@@ -1337,7 +1337,7 @@ def test_transient_authentication_failure_retries_on_the_next_round(tmp_path, mo
     # The failed login only costs one round: the next round retries it on the normal cadence.
     assert len(attempts) == 2 and school.authenticated
     assert waits and all(seconds >= 0 for seconds in waits)
-    assert not json.loads((tmp_path / 'task.json').read_text()).get('retry_at')
+    assert not json.loads((tmp_path / 'task.json').read_text(encoding='utf-8')).get('retry_at')
 
 @pytest.mark.parametrize('endpoint', ['queryActivityList.do', 'vcode.do', 'addReservation.do'])
 @pytest.mark.parametrize('error', [requests.ConnectionError, lambda _: RemoteError('invalid_json'),
@@ -1355,7 +1355,7 @@ def test_transient_request_errors_never_save_backoff(tmp_path, monkeypatch, endp
     monkeypatch.setattr(school, 'request', fail)
 
     def stop(_):
-        saved = json.loads((tmp_path / 'task.json').read_text())
+        saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
         assert saved['health']['phase'] != 'backoff'
         # No wait/backoff state is persisted: the failure only costs this round.
         assert 'cooldowns' not in saved
@@ -1449,7 +1449,7 @@ def test_success_requires_both_school_fields_and_failure_never_locks(tmp_path, r
     school.activities = [lecture()]
     school.submit_replies = [reply]
     assert execute(school, tmp_path) == 130
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['status'] == 'scanning'
     # A failed receipt creates no lock, hold or pending marker; the next round simply continues.
     assert not any(key in saved for key in ('holds', 'pending_since', 'cooldowns', 'retry_at'))
@@ -1472,7 +1472,7 @@ def test_each_cycle_submits_once_and_reselects_without_a_skip_marker(tmp_path):
             raise KeyboardInterrupt
     assert execute(school, tmp_path, sleep=pause) == 130
     assert rounds == [['one'], ['one', 'one'], ['one', 'one', 'one']]
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert not any(key in saved for key in ('cooldowns', 'holds', 'pending_since'))
 
 def test_control_changes_during_precommit_are_observed_next_cycle(tmp_path, monkeypatch):
@@ -1499,7 +1499,7 @@ def test_control_changes_during_precommit_are_observed_next_cycle(tmp_path, monk
     # The stop request made while the precommit save happened is seen at the next round start.
     assert checks == [False, True]
     assert school.submitted == ['one']
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert 'retry_server' not in saved and 'retry_at' not in saved
     assert saved['status'] == 'scanning'
 
@@ -1523,7 +1523,7 @@ def test_transport_failure_retries_next_cycle_without_extra_queries(tmp_path, fa
     assert execute(school, tmp_path, sleep=pause) == 130
     assert rounds == [1, 2]
     assert sum(url.endswith('queryMyActivityList.do') for _, url, _ in school.requests) == 1
-    assert json.loads((tmp_path / 'task.json').read_text())['status'] == 'scanning'
+    assert json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))['status'] == 'scanning'
 
 def test_event_reader_has_three_attempts_then_requires_redispatch():
     calls = []

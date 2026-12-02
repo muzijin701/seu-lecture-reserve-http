@@ -184,11 +184,11 @@ def diagnostics_rows(directory):
     path = directory / 'diagnostics.jsonl'
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines()]
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
 
 
 def saved_task(directory):
-    return json.loads((directory / 'task.json').read_text())
+    return json.loads((directory / 'task.json').read_text(encoding='utf-8'))
 
 
 def seed_opening_selection(directory, *, start='2026-10-18T12:00:10+08:00'):

@@ -33,7 +33,7 @@ def test_native_open_activity_is_submitted_then_confirmed_by_activity_id(tmp_pat
     assert events == []
     assert 'event=reservation_succeeded' in capsys.readouterr().out
     assert not (tmp_path / 'events.log').exists()
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['status'] == 'scanning' and not saved['activity']
 
 def test_confirmed_target_ends_the_opening_window_while_other_categories_are_needed(tmp_path, monkeypatch):
@@ -60,7 +60,7 @@ def test_confirmed_target_ends_the_opening_window_while_other_categories_are_nee
         raise KeyboardInterrupt
     assert execute(school, tmp_path, clock=lambda: OPEN, sleep=stop, background_poller=True) == 130
     assert len(waits) == 1 and 4 <= waits[0] <= 6
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['selection']['activities'][0]['reason'] == 'candidate'
     assert saved['health']['progress']['missing']
 
@@ -89,7 +89,7 @@ def test_unknown_native_schema_alerts_even_before_opening(tmp_path, changes):
                    notify=events.append, sleep=wait) == 130
     assert events == []
     assert school.submitted == []
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['health']['last_error'] == 'activity_schema_unknown'
     assert saved['health']['last_query_at'] == 0
 
@@ -231,7 +231,7 @@ def test_opening_network_failure_retries_at_fast_cadence_without_counting(tmp_pa
         raise KeyboardInterrupt
     assert execute(flaky, tmp_path, clock=lambda: OPEN + 15, sleep=stop) == 130
     assert len(waits) == 1 and .5 <= waits[0] <= 1.5
-    assert json.loads((tmp_path / 'task.json').read_text())['health']['failure_count'] == 0
+    assert json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))['health']['failure_count'] == 0
 
 def test_opening_history_failure_does_not_hide_activity_polling(tmp_path):
     class FlakyHistory(ActivitySchool):
@@ -299,7 +299,7 @@ def test_slow_captcha_path_submits_without_an_extra_list_query(tmp_path):
         return '1234'
     assert execute(school, tmp_path, clock=clock, recognize=recognize, sleep=interrupted) == 130
     assert school.submitted == ['native']
-    lines = [json.loads(line) for line in (tmp_path / 'diagnostics.jsonl').read_text().splitlines()]
+    lines = [json.loads(line) for line in (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8').splitlines()]
     assert not any(line['event'] == 'candidate_revalidated' for line in lines)
 
 def test_overload_503_is_an_ordinary_failure_that_waits_the_normal_interval(tmp_path):
@@ -325,7 +325,7 @@ def test_overload_503_is_an_ordinary_failure_that_waits_the_normal_interval(tmp_
     assert execute(school, tmp_path, clock=lambda: OPEN, sleep=stop) == 130
     # 503 is not a server-directed wait any more: the next attempt keeps the normal round cadence.
     assert waits and 4 <= waits[0] <= 6
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert not saved.get('retry_at') and not saved.get('retry_server')
     assert 'cooldowns' not in saved
     errors = [row for row in saved['run_log'] if row.get('kind') == 'request_error']
@@ -369,7 +369,7 @@ def test_invalid_ocr_retries_on_the_next_scan_without_cooldown(tmp_path):
     assert execute(school, tmp_path, clock=lambda: OPEN, sleep=stop, recognize=lambda _: '') == 130
     captchas = [url for _, url, _ in school.requests if url.endswith('vcode.do')]
     assert len(captchas) == 2
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert 'cooldowns' not in saved and not saved.get('retry_at')
     assert not saved['confirmed_reservations']
 
@@ -412,7 +412,7 @@ def test_slower_phase_keeps_scheduled_snapshots_without_extra_queries(tmp_path, 
                if url.endswith(('queryActivityList.do', 'queryMyActivityList.do'))]
     assert waits == [1.5, 1.5]
     assert queries == []  # Both queries belong to the constructed readers, including bootstrap.
-    diagnostics = [json.loads(line) for line in (tmp_path / 'diagnostics.jsonl').read_text().splitlines()]
+    diagnostics = [json.loads(line) for line in (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8').splitlines()]
     assert not any(row['event'] == 'opening_sync_fallback' for row in diagnostics)
 
 class CampusSchool(School):
@@ -615,7 +615,7 @@ def test_new_background_history_replaces_a_still_cached_history(tmp_path, monkey
     assert intervals and all(interval is None for interval in intervals)
     assert FakePoller.instances and all(.05 <= poller.interval() <= .10 for poller in FakePoller.instances)
     assert not any(url.endswith('queryMyActivityList.do') for _, url, _ in school.requests)
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['selection']['activities'][0]['reason'] == 'time_conflict'
 
 class CampusAppEntryFailure(CampusSchool):
@@ -1057,7 +1057,7 @@ def test_done_status_in_a_v3_task_keeps_scanning(tmp_path):
     saved = saved_task(tmp_path)
     # A v3 task can still carry the old terminal status; the scan must reset it, not stop.
     saved.update(status='done', activity='old-success')
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
     school.activities = [lecture('extra', HDLX_DISPLAY=OTHER)]
     assert execute(school, tmp_path) == 130
     assert school.submitted == ['extra']

@@ -892,7 +892,7 @@ def test_login_with_trusted_device_sends_and_reuses_the_persisted_fingerprint(tm
     client, session = cas_client(trust_device=True, fingerprint_dir=tmp_path)
     client.login('https://ehall.seu.edu.cn/service')
     data = cas_login_data(session)
-    stored = (tmp_path / FINGERPRINT_FILE).read_text()
+    stored = (tmp_path / FINGERPRINT_FILE).read_text(encoding='utf-8')
     assert re.fullmatch(r'[A-Za-z0-9_-]{8,128}', stored)
     assert data['rememberTrustDevice'] is True
     assert data['fingerPrint'] == stored
@@ -1305,7 +1305,7 @@ def test_expired_persisted_cookie_is_not_loaded(tmp_path):
 
 
 def test_corrupt_cookie_file_falls_back_to_password_login(tmp_path):
-    (tmp_path / TRUST_COOKIES_FILE).write_text('PRIVATE not json')
+    (tmp_path / TRUST_COOKIES_FILE).write_text('PRIVATE not json', encoding='utf-8')
     client, session = campus_client(tmp_path, verify=VERIFY_REDIRECT)
     client.authenticate()
     assert session.verify_calls == 0
@@ -1315,7 +1315,7 @@ def test_corrupt_cookie_file_falls_back_to_password_login(tmp_path):
 
 def test_unwritable_trust_state_directory_does_not_break_login(tmp_path):
     directory = tmp_path / 'not-a-directory'
-    directory.write_text('file')
+    directory.write_text('file', encoding='utf-8')
     client, session = campus_client(directory, verify=VERIFY_REDIRECT)
     client.authenticate()
     assert session.cas_login_calls == 1 and session.authenticated

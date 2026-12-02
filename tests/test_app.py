@@ -305,7 +305,7 @@ def test_tls_diagnostic_does_not_expose_proxy_or_exception(
                    sleep=interrupted, prompt=interrupted) == 130
     assert saved_task(tmp_path)['health']['last_error'] == 'tls_failure'
     assert 'SECRET' not in capsys.readouterr().out
-    assert 'SECRET' not in (tmp_path / 'diagnostics.jsonl').read_text()
+    assert 'SECRET' not in (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8')
 
 @pytest.mark.parametrize('error, exit_code, expected_last_error', [
     (ValueError, 130, 'invalid_activity_data'),
@@ -318,7 +318,7 @@ def test_local_error_in_mine_does_not_echo_exception(tmp_path, capsys, monkeypat
     assert execute(School(), tmp_path) == exit_code
     assert saved_task(tmp_path)['health']['last_error'] == expected_last_error
     assert 'SECRET' not in capsys.readouterr().out
-    assert 'SECRET' not in (tmp_path / 'task.json').read_text()
+    assert 'SECRET' not in (tmp_path / 'task.json').read_text(encoding='utf-8')
 
 def test_login_passes_cas_browser_user_agent_requirement(tmp_path, capsys):
     class BrowserOnlySchool(School):
@@ -431,7 +431,7 @@ def test_rejected_receipt_keeps_message_private_and_redacts_response(tmp_path):
                       'datas': {'ticket': '[已脱敏]', 'count': 2,
                                 'echo': '[已脱敏]', 'password': '[已脱敏]'},
                       'debugException': None}
-    assert 'SECRET' not in (tmp_path / 'task.json').read_text()
+    assert 'SECRET' not in (tmp_path / 'task.json').read_text(encoding='utf-8')
     assert '验证码' not in json.dumps(saved, ensure_ascii=False)
 
 def test_not_started_receipt_is_retried_on_the_next_round(tmp_path):
@@ -592,7 +592,7 @@ def test_category_order_precedes_time_and_title_order(tmp_path):
 
 def test_corrupt_checkpoint_stops_before_any_network_request(tmp_path):
     school = School()
-    (tmp_path / 'task.json').write_text('{invalid')
+    (tmp_path / 'task.json').write_text('{invalid', encoding='utf-8')
     assert execute(school, tmp_path) == 1
     assert not school.requests
 
@@ -600,7 +600,7 @@ def test_corrupt_checkpoint_stops_before_any_network_request(tmp_path):
 def test_older_or_unknown_task_versions_are_rejected(tmp_path, version):
     school = School()
     (tmp_path / 'task.json').write_text(json.dumps(
-        {'version': version, 'account': 'x', 'status': 'scanning', 'activity': ''}))
+        {'version': version, 'account': 'x', 'status': 'scanning', 'activity': ''}), encoding='utf-8')
     assert execute(school, tmp_path) == 1
     assert not school.requests
 
@@ -687,7 +687,7 @@ def test_ocr_model_is_warmed_once_before_the_first_submission(tmp_path, monkeypa
     assert created == ['engine']
     assert school.submitted == ['one']
     lines = [json.loads(line) for line in
-             (tmp_path / 'diagnostics.jsonl').read_text().splitlines()]
+             (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8').splitlines()]
     warm = [line for line in lines if line['event'] == 'ocr_ready']
     assert len(warm) == 1 and warm[0]['duration_seconds'] >= 0
     started = next(line for line in lines if line['event'] == 'submission_started')
@@ -1357,7 +1357,7 @@ def test_non_ascii_ocr_from_recognizer_is_retried_without_submitting(tmp_path):
     school.activities = [lecture()]
     assert execute(school, tmp_path, recognize=lambda _: '中文验证码') == 130
     assert school.submitted == []
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert 'cooldowns' not in saved and not saved.get('retry_at')
 
 def test_conflicting_duplicate_candidates_skip_only_that_activity(tmp_path, capsys):

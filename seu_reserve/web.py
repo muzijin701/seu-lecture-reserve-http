@@ -3,6 +3,7 @@
 import argparse
 import errno
 import hmac
+import mimetypes
 import multiprocessing
 import socket
 import sqlite3
@@ -31,6 +32,9 @@ from .config import (AppConfig, ConfigStore, SettingsInput, is_loopback_host, re
 from .manager import Manager
 
 ASSETS = Path(__file__).parent / 'web_assets'
+# Windows registry often maps .js to application/javascript; enforce standard MIME types for static assets.
+mimetypes.add_type('text/javascript', '.js')
+mimetypes.add_type('text/css', '.css')
 CAMPUSES = ['九龙湖校区', '四牌楼校区', '丁家桥校区', '无锡校区', '苏州校区']
 MAX_BODY_BYTES = 65536
 SOURCE_LABELS = {'portable': '便携目录', 'home': '用户目录'}

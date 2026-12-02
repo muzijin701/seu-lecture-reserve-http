@@ -467,7 +467,7 @@ def test_ten_real_spawned_processes_are_isolated(tmp_path):
         for entry in entries:
             manager.start(entry['id'])
         until(lambda: all(manager.snapshot(entry)['challenge'] for entry in entries))
-        pids = {(accounts.state_dir(entry['id']) / 'synthetic-marker').read_text() for entry in entries}
+        pids = {(accounts.state_dir(entry['id']) / 'synthetic-marker').read_text(encoding='utf-8') for entry in entries}
         assert len(pids) == 10
         first, second = entries[:2]
         with pytest.raises(ValueError, match='challenge_expired'):
@@ -508,7 +508,7 @@ def test_stop_during_a_round_is_observed_at_the_next_round(tmp_path):
     # Control state is checked once at the beginning of each round: a stop requested while the
     # list request is in flight is observed at the next round, not inside this one.
     assert result == 130 and school.submitted == ['one']
-    assert json.loads((tmp_path / 'task.json').read_text())['status'] == 'scanning'
+    assert json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))['status'] == 'scanning'
 
 def test_parallel_start_cannot_overtake_configuration_restart(tmp_path):
     accounts = Accounts(tmp_path)
@@ -577,7 +577,7 @@ def test_real_engine_sms_bridge_uses_the_current_account_challenge(tmp_path, mon
     module.worker_main(account, str(accounts.root), {}, commands, updates, stopped)
     thread.join(5)
     assert school.sms_sends == 1 and school.authenticated and len(set(seen)) == 2
-    assert '654321' not in (accounts.state_dir(account['id']) / 'runner.log').read_text()
+    assert '654321' not in (accounts.state_dir(account['id']) / 'runner.log').read_text(encoding='utf-8')
 
 def test_shutdown_reaps_all_children_even_when_catalogue_is_unavailable(tmp_path, monkeypatch):
     accounts = Accounts(tmp_path)
@@ -603,7 +603,7 @@ def test_corrupt_task_stops_before_ocr_and_does_not_enter_restart_loop(tmp_path,
     account = accounts.create(account_data())
     directory = accounts.state_dir(account['id'])
     directory.mkdir()
-    (directory / 'task.json').write_text('not json')
+    (directory / 'task.json').write_text('not json', encoding='utf-8')
     monkeypatch.setattr(module.signal, 'signal', lambda *args: None)
 
     def unexpected():

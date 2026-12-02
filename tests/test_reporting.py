@@ -44,9 +44,9 @@ def mailed_run(school, directory, **options):
 
 def clear_retry(directory):
     path = directory / 'task.json'
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text(encoding='utf-8'))
     saved['retry_at'] = 0
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
 
 def advancing(start, stop_after=5):
     """Advance simulated time until the five-minute query alert is due.
@@ -72,7 +72,7 @@ def test_booking_and_goal_completion_are_recorded_but_not_mailed(tmp_path, smtp,
     assert smtp.send_message.call_count == 0
     log = capsys.readouterr().out
     assert 'event=reservation_succeeded' in log and 'event=goal_completed' in log
-    assert json.loads((tmp_path / 'task.json').read_text())['status'] == 'scanning'
+    assert json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))['status'] == 'scanning'
 
 def test_success_mail_is_short_and_human_readable(tmp_path, smtp):
     school = School()
@@ -103,7 +103,7 @@ def test_no_daily_report_at_twenty_and_no_report_timestamp(tmp_path, smtp):
     now = moment('2026-10-18 20:00:00').timestamp()
     assert mailed_run(school, tmp_path, clock=lambda: now) == 130
     assert smtp.send_message.call_count == 0
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert 'last_report_at' not in saved and saved['health']['last_mail_event'] == 'none'
 
 def test_query_failure_mails_once_after_five_minutes_and_recovery_does_not(tmp_path, smtp, capsys):
@@ -121,7 +121,7 @@ def test_query_failure_mails_once_after_five_minutes_and_recovery_does_not(tmp_p
     assert '一般无需操作' in body
     assert '进度：' in body and '账号：' in body
     assert '事件：' not in body and 'uv run' not in body and '最近业务错误' not in body
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['query_failure_since'] == 1000 and 'query_failure' in saved['alerts']
     clear_retry(tmp_path)
     school.query_statuses = []
@@ -131,7 +131,7 @@ def test_query_failure_mails_once_after_five_minutes_and_recovery_does_not(tmp_p
     assert mailed_run(school, tmp_path, clock=lambda: state['now'], sleep=stop) == 130
     assert smtp.send_message.call_count == 1
     assert 'event=query_recovered' in capsys.readouterr().out
-    recovered = json.loads((tmp_path / 'task.json').read_text())
+    recovered = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert 'query_failure_since' not in recovered and 'query_failure' not in recovered['alerts']
 
 def test_new_outage_after_recovery_alerts_again_after_five_minutes(tmp_path, smtp):
@@ -164,13 +164,13 @@ def test_partial_recovery_does_not_clear_query_alert(tmp_path, smtp):
         raise KeyboardInterrupt
     assert mailed_run(school, tmp_path, clock=lambda: state['now'], sleep=stop_after_one) == 130
     assert smtp.send_message.call_count == 1
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert 'query_failure_since' in saved and 'query_failure' in saved['alerts']
     clear_retry(tmp_path)
     school.query_statuses = []
     assert mailed_run(school, tmp_path, clock=lambda: state['now'], sleep=stop_after_one) == 130
     assert smtp.send_message.call_count == 1
-    cleared = json.loads((tmp_path / 'task.json').read_text())
+    cleared = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert 'query_failure_since' not in cleared and 'query_failure' not in cleared['alerts']
 
 def test_authentication_alert_attempt_survives_restart_even_if_mail_failed(tmp_path):
@@ -202,7 +202,7 @@ def test_query_alert_attempt_survives_restart_even_if_mail_failed(tmp_path):
 def test_disabling_mail_does_not_consume_a_new_persistent_alert(tmp_path):
     school = School(sms=True)
     assert execute(school, tmp_path, notify=None) == 130
-    assert not json.loads((tmp_path / 'task.json').read_text())['alerts']
+    assert not json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))['alerts']
     events = []
     assert execute(school, tmp_path, notify=events.append) == 130
     assert events == ['authentication_required']
@@ -210,23 +210,23 @@ def test_disabling_mail_does_not_consume_a_new_persistent_alert(tmp_path):
 def test_mail_history_survives_disabled_restart_and_old_unknown_duration(tmp_path):
     assert execute(School(), tmp_path) == 130
     path = tmp_path / 'task.json'
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text(encoding='utf-8'))
     saved['health'].update(last_mail_at=900, mail_status='failed', last_mail_status='failed',
                            last_mail_error='tls_failed', last_mail_event='query_failure',
                            last_mail_duration_seconds=1.25)
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
     assert execute(School(), tmp_path, notify=None) == 130
-    health = json.loads(path.read_text())['health']
+    health = json.loads(path.read_text(encoding='utf-8'))['health']
     assert health['mail_status'] == 'disabled' and health['last_mail_status'] == 'failed'
     assert health['last_mail_error'] == 'tls_failed' and health['last_mail_event'] == 'query_failure'
     assert health['last_mail_duration_seconds'] == 1.25
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text(encoding='utf-8'))
     for key in ('last_mail_error', 'last_mail_event', 'last_mail_duration_seconds', 'last_mail_status'):
         saved['health'].pop(key)
     saved['health']['mail_status'] = 'failed'
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
     assert execute(School(), tmp_path, notify=None) == 130
-    health = json.loads(path.read_text())['health']
+    health = json.loads(path.read_text(encoding='utf-8'))['health']
     assert health['last_mail_error'] == 'unknown' and health['last_mail_duration_seconds'] is None
 
 @pytest.mark.parametrize('error, reason', [
@@ -260,7 +260,7 @@ def test_test_mail_and_runtime_share_safe_failure_classification(tmp_path, smtp,
     output = capsys.readouterr().out
     assert output.count('event=notification_failed reason=' + reason) == 1
     assert 'PRIVATE' not in output and 'private@example.org' not in output
-    saved = json.loads((tmp_path / 'runtime' / 'task.json').read_text())['health']
+    saved = json.loads((tmp_path / 'runtime' / 'task.json').read_text(encoding='utf-8'))['health']
     assert saved['last_mail_error'] == reason
 
 def test_alert_mail_uses_current_confirmed_progress_without_details(tmp_path, smtp, capsys):
@@ -287,7 +287,7 @@ def test_disabled_mail_and_goal_completed_tasks_do_not_mail(tmp_path, smtp):
     for _ in range(2):
         assert mailed_run(school, tmp_path / 'completed') == 130
     assert smtp.send_message.call_count == 0
-    saved = json.loads((tmp_path / 'completed' / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'completed' / 'task.json').read_text(encoding='utf-8'))
     assert saved['status'] == 'scanning'
     assert 'last_report_at' not in saved and saved['health']['last_mail_event'] == 'none'
 
@@ -346,7 +346,7 @@ def test_success_mail_updates_health_with_completion_time_without_sending_checkp
     assert run(Settings(state_dir=tmp_path, mail_success=True), session=school,
                environ=MAIL, background_poller=False, sleep=wait_after_flush,
                clock=lambda: now[0], prompt=interrupted, recognize=lambda _: '1234') == 130
-    health = json.loads((tmp_path / 'task.json').read_text())['health']
+    health = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))['health']
     expected = 'failed' if mail_fails else 'accepted'
     assert health['mail_status'] == expected
     assert health['last_mail_status'] == expected
@@ -430,7 +430,7 @@ def test_excluded_category_missing_fields_does_not_block_target(tmp_path, exclud
     school.activities = [excluded, activity()]
     settings = Settings(state_dir=tmp_path, categories=(SERIES_CATEGORIES[0],))
     assert execute(school, tmp_path, settings=settings, clock=lambda: OPEN) == 130
-    result = json.loads((tmp_path / 'task.json').read_text())['selection']['activities']
+    result = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))['selection']['activities']
     assert {k: v for k, v in result[0].items() if k != 'wid'} == dict(
         title='', reason='category_not_allowed', reservation_start=None, reservation_end=None)
     assert result[1]['reason'] == 'candidate'
@@ -469,7 +469,7 @@ def test_selection_reasons_are_recorded_for_each_rejection_case(tmp_path, change
     settings = Settings(state_dir=tmp_path, **filters)
     assert execute(school, tmp_path, settings=settings, clock=lambda: now) == 130
     assert not school.submitted
-    stored = json.loads((tmp_path / 'task.json').read_text())['selection']['activities']
+    stored = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))['selection']['activities']
     assert len(stored) == 1 and stored[0]['reason'] == reason
     assert stored[0]['reservation_start'] == '2029-12-31T19:00:00+08:00'
     assert stored[0]['wid'] == 'native'
@@ -480,7 +480,7 @@ def test_private_titles_stay_in_task_and_are_never_logged_to_stdout(tmp_path, ca
     school.submit_replies = [{'code': 1, 'msg': '验证码错误'}] * 8
     assert execute(school, tmp_path, clock=lambda: 1000) == 130
     path = tmp_path / 'task.json'
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text(encoding='utf-8'))
     assert saved['selection']['activities'][0]['reason'] == 'candidate'
     assert execute(school, tmp_path, clock=lambda: 1001) == 130
     normal_out = capsys.readouterr().out
@@ -492,17 +492,17 @@ def test_selection_and_mail_evidence_survive_restart_and_unknown_fields_are_drop
     school = School()
     school.activities = [lecture(SFKSYY=0)]
     assert execute(school, tmp_path, clock=lambda: 1000) == 130
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     saved['selection']['activities'][0]['extra'] = 'PRIVATE EXTRA'
     saved['health'].update(last_mail_at=900, mail_status='accepted', last_mail_status='accepted',
                            last_mail_event='query_failure', last_mail_duration_seconds=1.25)
     path = tmp_path / 'task.json'
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
     school.mine = attended(5) + [lecture(f'planned-{i}', HDLX_DISPLAY=SERIES_CATEGORIES[3],
         KSSJ=f'2030-01-0{i + 1} 10:00:00', JSSJ=f'2030-01-0{i + 1} 11:00:00') for i in range(3)]
     assert execute(school, tmp_path, notify=None, clock=lambda: 1100) == 130
     output = capsys.readouterr().out
-    reloaded = json.loads(path.read_text())
+    reloaded = json.loads(path.read_text(encoding='utf-8'))
     assert reloaded['selection']['updated_at'] == 1100
     assert reloaded['selection']['activities'][0]['reason'] == 'time_conflict'
     assert 'extra' not in reloaded['selection']['activities'][0]
@@ -518,9 +518,9 @@ def test_invalid_alert_metadata_does_not_overwrite_original_or_contact_school(tm
     school = School()
     assert execute(school, tmp_path) == 130
     path = tmp_path / 'task.json'
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text(encoding='utf-8'))
     saved[field] = value
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
     original = path.read_bytes()
     school.requests.clear()
     assert execute(school, tmp_path) == 1
@@ -530,20 +530,20 @@ def test_rotate_diagnostics_archives_an_oversized_log_without_losing_content(tmp
     active = tmp_path / 'diagnostics.jsonl'
     prev = tmp_path / 'diagnostics.jsonl.prev'
     first = '{"event":"old"}\n' * 4
-    active.write_text(first)
+    active.write_text(first, encoding='utf-8')
     rotate_diagnostics(tmp_path, limit=10)
-    assert prev.read_text() == first
+    assert prev.read_text(encoding='utf-8') == first
     assert not active.exists() and not list(tmp_path.glob('diagnostics-*.jsonl'))
 
     second = '{"event":"newer"}\n' * 4
-    active.write_text(second)
+    active.write_text(second, encoding='utf-8')
     rotate_diagnostics(tmp_path, limit=10)
     # A subsequent rotation overwrites the single .prev backup rather than accumulating archives.
-    assert prev.read_text() == second
+    assert prev.read_text(encoding='utf-8') == second
     assert not active.exists() and not list(tmp_path.glob('diagnostics-*.jsonl'))
 
 def snapshot(directory):
-    return json.loads((directory / 'task.json').read_text())['health']
+    return json.loads((directory / 'task.json').read_text(encoding='utf-8'))['health']
 
 def test_successful_scan_is_observable_while_running_and_after_stop(tmp_path):
     def wait(seconds):
@@ -563,7 +563,7 @@ def test_health_and_selection_snapshot_fields_are_persisted(tmp_path):
     school = School()
     school.activities = [lecture(SFKSYY=0)]
     assert execute(school, tmp_path, clock=lambda: 1000, notify=None) == 130
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['status'] == 'scanning' and not task_running(tmp_path)
     health = saved['health']
     assert health['phase'] == 'stopped'
@@ -596,10 +596,10 @@ def test_query_failure_mail_failure_and_recovery_are_visible_without_repeats(tmp
     assert states[0]['last_error_active'] is True
     assert states[0]['last_query_at'] == 0
     assert snapshot(tmp_path)['mail_status'] == 'failed'
-    assert 'SECRET' not in (tmp_path / 'task.json').read_text()
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    assert 'SECRET' not in (tmp_path / 'task.json').read_text(encoding='utf-8')
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     saved['retry_at'] = 0
-    (tmp_path / 'task.json').write_text(json.dumps(saved))
+    (tmp_path / 'task.json').write_text(json.dumps(saved), encoding='utf-8')
     school.query_statuses = []
     def stop(seconds):
         raise KeyboardInterrupt
@@ -628,20 +628,20 @@ def test_fatal_errors_notify_once_and_preserve_safe_failure_state(tmp_path, caps
     assert current['phase'] == 'failed'
     assert current['mail_status'] == ('failed' if mail_fails else 'accepted')
     assert not task_running(tmp_path)
-    assert 'SECRET' not in capsys.readouterr().out + (tmp_path / 'task.json').read_text()
+    assert 'SECRET' not in capsys.readouterr().out + (tmp_path / 'task.json').read_text(encoding='utf-8')
 
 def test_invalid_task_notifies_without_overwriting_the_original(tmp_path):
     path = tmp_path / 'task.json'
-    path.write_text('invalid SECRET')
+    path.write_text('invalid SECRET', encoding='utf-8')
     messages = []
     school = School()
     assert execute(school, tmp_path, notify=messages.append) == 1
     assert messages == ['task_failed']
-    assert path.read_text() == 'invalid SECRET'
+    assert path.read_text(encoding='utf-8') == 'invalid SECRET'
     assert not school.requests
 
 def test_default_mailer_is_available_for_task_initialization_failure(tmp_path, monkeypatch):
-    (tmp_path / 'task.json').write_text('invalid')
+    (tmp_path / 'task.json').write_text('invalid', encoding='utf-8')
     messages = []
     class SMTP:
         def __init__(self, host, port, **kwargs):
@@ -688,14 +688,14 @@ def test_unconfirmed_submissions_are_recorded_but_not_mailed(tmp_path, capsys):
 def test_invalid_health_is_isolated_without_leaking_or_overwriting_task(tmp_path, capsys, changes):
     assert execute(School(), tmp_path) == 130
     path = tmp_path / 'task.json'
-    saved = json.loads(path.read_text())
+    saved = json.loads(path.read_text(encoding='utf-8'))
     saved['health'].update(changes)
-    path.write_text(json.dumps(saved))
-    original = path.read_text()
+    path.write_text(json.dumps(saved), encoding='utf-8')
+    original = path.read_text(encoding='utf-8')
     capsys.readouterr()
     assert execute(School(), tmp_path) == 1
     assert 'SECRET' not in capsys.readouterr().out
-    assert path.read_text() == original
+    assert path.read_text(encoding='utf-8') == original
 
 def test_lock_probe_does_not_create_files_or_hide_permission_errors(tmp_path, monkeypatch):
     missing = tmp_path / 'unused'
@@ -709,7 +709,7 @@ def test_lock_probe_does_not_create_files_or_hide_permission_errors(tmp_path, mo
 
 def test_failed_atomic_health_write_keeps_the_previous_task(tmp_path, monkeypatch):
     task = Task(tmp_path, 'test-user')
-    original = task.path.read_text()
+    original = task.path.read_text(encoding='utf-8')
     def failed_replace(*args):
         raise OSError('simulated disk error')
     monkeypatch.setattr(os, 'replace', failed_replace)
@@ -717,7 +717,7 @@ def test_failed_atomic_health_write_keeps_the_previous_task(tmp_path, monkeypatc
         task.data['health'] = {'phase': 'waiting'}
         with pytest.raises(OSError):
             task.save()
-        assert task.path.read_text() == original
+        assert task.path.read_text(encoding='utf-8') == original
         assert not list(tmp_path.glob('.task-*'))
     finally:
         task.close()
@@ -727,27 +727,33 @@ def test_failed_atomic_health_write_keeps_the_previous_task(tmp_path, monkeypatc
 def test_process_exit_releases_lock_and_cannot_report_old_snapshot_as_running(tmp_path, graceful):
     state_dir = tmp_path / 'state'
     tests_directory = Path(__file__).resolve().parent
-    code = (
-        f'import signal, sys; from pathlib import Path; sys.path.insert(0, {str(tests_directory)!r}); '
-        'from fakes import School; import requests; School.close = lambda self: None; requests.Session = School; '
-        'from seu_reserve.app import Settings, run; '
-        'def stop(*_): raise KeyboardInterrupt\n'
-        'signal.signal(signal.SIGTERM, stop); '
+    code = '\n'.join([
+        'import signal, sys',
+        'from pathlib import Path',
+        f'sys.path.insert(0, {str(tests_directory)!r})',
+        'from fakes import School',
+        'import requests',
+        'School.close = lambda self: None',
+        'requests.Session = School',
+        'from seu_reserve.app import Settings, run',
+        'def stop(*_): raise KeyboardInterrupt',
+        'signal.signal(signal.SIGTERM, stop)',
         f'raise SystemExit(run(Settings(state_dir=Path({str(state_dir)!r})), '
         "environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'}, "
-        "recognize=lambda _: '1234', background_poller=False))"
-    )
+        "recognize=lambda _: '1234', background_poller=False))",
+    ])
     process = subprocess.Popen([sys.executable, '-c', code], cwd=tmp_path, env={},
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             if (state_dir / 'task.json').exists():
-                saved = json.loads((state_dir / 'task.json').read_text())
+                saved = json.loads((state_dir / 'task.json').read_text(encoding='utf-8'))
                 if saved.get('health', {}).get('phase') == 'waiting':
                     break
             if process.poll() is not None:
-                pytest.fail('offline worker exited before waiting')
+                out, err = process.communicate(timeout=5)
+                pytest.fail(f'offline worker exited before waiting: {out}{err}')
             time.sleep(0.02)
         else:
             pytest.fail('offline worker did not reach waiting')

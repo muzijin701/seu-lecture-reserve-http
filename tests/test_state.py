@@ -59,7 +59,7 @@ def test_save_retries_a_transient_file_sharing_violation(tmp_path, monkeypatch):
         task.save()
     finally:
         task.close()
-    saved = json.loads((tmp_path / 'task.json').read_text())
+    saved = json.loads((tmp_path / 'task.json').read_text(encoding='utf-8'))
     assert saved['status'] == 'scanning'
     assert len(calls) == 3
     assert not list(tmp_path.glob('.task-*'))
@@ -111,7 +111,7 @@ def test_state_file_symlinks_are_rejected_without_changing_target(
         monkeypatch.delattr(os, 'O_NOFOLLOW', raising=False)
     target = tmp_path / 'private'
     if existing_target:
-        target.write_text('do not change')
+        target.write_text('do not change', encoding='utf-8')
     link = tmp_path / 'diagnostics.jsonl'
     try:
         link.symlink_to(target)
@@ -123,7 +123,7 @@ def test_state_file_symlinks_are_rejected_without_changing_target(
         open_nofollow(link, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
     assert target.exists() == existing_target
     if existing_target:
-        assert target.read_text() == 'do not change'
+        assert target.read_text(encoding='utf-8') == 'do not change'
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Windows open handles prevent this replacement')
 def test_state_file_replaced_during_open_is_rejected(tmp_path, monkeypatch):
@@ -135,13 +135,13 @@ def test_state_file_replaced_during_open_is_rejected(tmp_path, monkeypatch):
         fd = original_open(*args, **kwargs)
         opened.append(fd)
         replacement = tmp_path / 'replacement'
-        replacement.write_text('do not change')
+        replacement.write_text('do not change', encoding='utf-8')
         os.replace(replacement, path)
         return fd
     monkeypatch.setattr(os, 'open', replace_after_open)
     with pytest.raises(OSError, match='unsafe_state_file'):
         open_nofollow(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-    assert path.read_text() == 'do not change'
+    assert path.read_text(encoding='utf-8') == 'do not change'
     with pytest.raises(OSError):
         os.fstat(opened[0])
 
@@ -150,22 +150,22 @@ def test_device_fingerprint_is_generated_once_and_reused(tmp_path):
     assert value.startswith('stable_')
     assert FINGERPRINT_PATTERN.fullmatch(value)
     path = tmp_path / FINGERPRINT_FILE
-    assert path.read_text() == value
+    assert path.read_text(encoding='utf-8') == value
     # A new login (new process, same state dir) must send the same device identity.
     assert load_or_create_device_fingerprint(tmp_path) == value
 
 def test_device_fingerprint_creates_a_missing_state_directory(tmp_path):
     nested = tmp_path / 'a' / 'b'
     value = load_or_create_device_fingerprint(nested)
-    assert (nested / FINGERPRINT_FILE).read_text() == value
+    assert (nested / FINGERPRINT_FILE).read_text(encoding='utf-8') == value
 
 def test_device_fingerprint_regenerates_a_malformed_file(tmp_path):
     path = tmp_path / FINGERPRINT_FILE
-    path.write_text('PRIVATE not a valid fingerprint\n')
+    path.write_text('PRIVATE not a valid fingerprint\n', encoding='utf-8')
     value = load_or_create_device_fingerprint(tmp_path)
     assert value != 'PRIVATE not a valid fingerprint'
     assert FINGERPRINT_PATTERN.fullmatch(value)
-    assert path.read_text() == value
+    assert path.read_text(encoding='utf-8') == value
 
 def test_device_fingerprint_returns_a_generated_value_when_it_cannot_persist(tmp_path, monkeypatch):
     from seu_reserve import state
@@ -181,13 +181,13 @@ def test_device_fingerprint_returns_a_generated_value_when_it_cannot_persist(tmp
 def test_device_fingerprint_survives_an_unusable_state_directory(tmp_path):
     # A path that exists but is not a directory must not fail the login attempt.
     directory = tmp_path / 'not-a-directory'
-    directory.write_text('file')
+    directory.write_text('file', encoding='utf-8')
     value = load_or_create_device_fingerprint(directory)
     assert value.startswith('stable_') and FINGERPRINT_PATTERN.fullmatch(value)
 
 def test_device_fingerprint_rejects_a_symlink_without_touching_its_target(tmp_path):
     target = tmp_path / 'private'
-    target.write_text('do not change')
+    target.write_text('do not change', encoding='utf-8')
     link = tmp_path / FINGERPRINT_FILE
     try:
         link.symlink_to(target)
@@ -197,7 +197,7 @@ def test_device_fingerprint_rejects_a_symlink_without_touching_its_target(tmp_pa
         raise
     value = load_or_create_device_fingerprint(tmp_path)
     assert value.startswith('stable_') and FINGERPRINT_PATTERN.fullmatch(value)
-    assert target.read_text() == 'do not change'
+    assert target.read_text(encoding='utf-8') == 'do not change'
     assert link.is_symlink()
 
 def school_trust_cookies():
@@ -266,15 +266,15 @@ def test_trust_cookies_drop_expired_and_skip_invalid_entries(tmp_path):
     path = tmp_path / TRUST_COOKIES_FILE
     owner = hashlib.sha256(b'10001').hexdigest()
     path.write_text(json.dumps({'account': owner, 'cookies': [
-        {'name': 42, 'value': 'x', 'domain': 'a', 'path': '/', 'secure': False, 'expires': None}]}))
+        {'name': 42, 'value': 'x', 'domain': 'a', 'path': '/', 'secure': False, 'expires': None}]}), encoding='utf-8')
     assert load_trust_cookies(tmp_path, account='10001') == []
 
 def test_trust_cookies_corrupt_or_non_list_file_is_ignored(tmp_path):
     path = tmp_path / TRUST_COOKIES_FILE
-    path.write_text('PRIVATE not json')
+    path.write_text('PRIVATE not json', encoding='utf-8')
     assert load_trust_cookies(tmp_path, account='10001') == []
     path.write_text(json.dumps({'name': 'TGT', 'value': 'x', 'domain': 'auth.seu.edu.cn',
-                                'path': '/', 'secure': True, 'expires': None}))
+                                'path': '/', 'secure': True, 'expires': None}), encoding='utf-8')
     assert load_trust_cookies(tmp_path, account='10001') == []
     assert load_trust_cookies(tmp_path / 'missing', account='10001') == []
 
@@ -307,7 +307,7 @@ def test_old_or_unknown_task_versions_are_rejected_without_overwriting(tmp_path,
     path = tmp_path / 'task.json'
     saved = saved_task(tmp_path)
     saved['version'] = version
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
     before = path.read_bytes()
     school.requests.clear()
     assert execute(school, tmp_path) == 1
@@ -329,7 +329,7 @@ def test_invalid_mail_history_is_rejected_without_overwriting_task(tmp_path, fie
     path = tmp_path / 'task.json'
     saved = saved_task(tmp_path)
     saved['health'][field] = value
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
     before = path.read_bytes()
     school.requests.clear()
     assert execute(school, tmp_path) == 1
@@ -357,7 +357,7 @@ def test_invalid_task_fields_are_rejected_without_overwriting(tmp_path, field, v
     path = tmp_path / 'task.json'
     saved = saved_task(tmp_path)
     saved[field] = value
-    path.write_text(json.dumps(saved))
+    path.write_text(json.dumps(saved), encoding='utf-8')
     before = path.read_bytes()
     school.requests.clear()
     assert execute(school, tmp_path) == 1
