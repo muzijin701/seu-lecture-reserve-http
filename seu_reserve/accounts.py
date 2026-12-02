@@ -77,7 +77,7 @@ def account_environ(account: Mapping[str, Any], shared: Mapping[str, str], *,
     result = {key: shared[key] for key in (*MAIL_KEYS, 'SEU_VPN_IP') if key in shared}
     result.update(SEU_USERNAME=account['username'], SEU_PASSWORD=account['password'])
     if not mail:
-        # Read-only commands (--check) never send mail, so a broken shared
+        # Read-only status/snapshot callers do not send mail, so a broken shared
         # SMTP configuration must not block them.
         for key in MAIL_KEYS:
             result.pop(key, None)
@@ -126,7 +126,7 @@ class Accounts:
                 try:
                     db.execute('ALTER TABLE accounts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0')
                 except sqlite3.OperationalError as exc:
-                    # A concurrent CLI/Web startup may have added the column between the check
+                    # A concurrent startup may have added the column between the check
                     # and the ALTER; that is the same end state, not a failure.
                     if 'duplicate column' not in str(exc).lower():
                         raise
@@ -218,11 +218,11 @@ class Accounts:
         directory = self.state_dir(identifier)
         validated: Task | None = None
         try:
-            # Lock before inspecting files: a first CLI start may be about to create task.json,
+            # Lock before inspecting files: another worker start may be about to create task.json,
             # so "no task.json yet" must never skip mutual exclusion.
             validated = Task(directory, account['username'])
-            # Tombstone before releasing the lock or touching files; a CLI that re-reads the
-            # catalogue now refuses to start this account.
+            # Tombstone before releasing the lock or touching files so no concurrent start can
+            # use this account while its directory is being removed.
             with closing(self.connect()) as db, db:
                 db.execute('UPDATE accounts SET deleting=1, desired=0 WHERE id=?', (identifier,))
             if directory.exists():

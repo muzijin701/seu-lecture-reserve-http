@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Typecheck and test
+        run: |
+          uv run --locked mypy seu_reserve
+          uv run --locked pytest -q
+
+      - name: Build standalone release archive
+        run: uv run --locked --with "pyinstaller>=6.10" python scripts/build_release.py
+
+      - name: Verify standalone CLI
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./dist/seu-reserve-*/seu-reserve.exe --version
+            ./dist/seu-reserve-*/seu-reserve.exe --help
+          else
+            ./dist/seu-reserve-*/seu-reserve --version
+            ./dist/seu-reserve-*/seu-reserve --help
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Collect release files and merge checksums
+        shell: bash
+        run: |
+          mkdir -p release-files
+          find release-artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} release-files/ \;
+          cat release-artifacts/*/SHA256SUMS.txt | sort -u > release-files/SHA256SUMS.txt
+          cp install.ps1 install.sh release-files/
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-files/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true

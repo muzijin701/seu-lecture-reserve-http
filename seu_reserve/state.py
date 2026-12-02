@@ -90,9 +90,9 @@ def read_json(path: Path) -> Any:
 def hold_checkpoint(directory: Path) -> Iterator[None]:
     """Hold the account checkpoint lock for a short critical section.
 
-    Unlike ``Task`` this does not create ``task.json``; it only guarantees that no reservation
-    process (CLI ``--account``) owns the checkpoint while the caller mutates the shared account
-    configuration. Raises ``ValueError('state_in_use')`` when another process owns it.
+    Unlike ``Task`` this does not create ``task.json``; it only guarantees that no external
+    process owns the checkpoint while the caller mutates the shared account configuration. Raises
+    ``ValueError('state_in_use')`` when another process owns it.
     """
     directory.mkdir(parents=True, exist_ok=True)
     fd = open_nofollow(directory / 'task.lock', os.O_CREAT | os.O_RDWR)

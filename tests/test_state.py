@@ -1,3 +1,5 @@
+"""Checkpoint persistence, lock safety, trust cookie storage, and malformed state regressions."""
+
 import hashlib
 import json
 import os
@@ -10,7 +12,9 @@ import pytest
 from seu_reserve.state import (FINGERPRINT_FILE, FINGERPRINT_PATTERN, TRUST_COOKIE_FIELDS,
                                TRUST_COOKIES_FILE, Task, load_or_create_device_fingerprint,
                                load_trust_cookies, open_nofollow, save_trust_cookies)
+from seu_reserve.state import task_running
 
+from fakes import School, execute, lecture, saved_task
 
 def test_unexpected_failure_alert_key_reloads_as_valid_state(tmp_path):
     # Each major alert keeps its own persisted dedupe key; a reload must accept it.
@@ -23,7 +27,6 @@ def test_unexpected_failure_alert_key_reloads_as_valid_state(tmp_path):
         assert reopened.data['alerts']['unexpected_failure'] == 1000
     finally:
         reopened.close()
-
 
 @pytest.mark.parametrize('booking', [
     [], {'start': True}, {'start': float('inf')}, {'online': 'true'},
@@ -39,7 +42,6 @@ def test_corrupt_receipt_confirmed_bookings_are_preserved_and_rejected(tmp_path,
     with pytest.raises(ValueError, match='state_invalid'):
         Task(tmp_path, 'test-user')
     assert path.read_bytes() == original
-
 
 def test_save_retries_a_transient_file_sharing_violation(tmp_path, monkeypatch):
     from seu_reserve import state
@@ -62,7 +64,6 @@ def test_save_retries_a_transient_file_sharing_violation(tmp_path, monkeypatch):
     assert len(calls) == 3
     assert not list(tmp_path.glob('.task-*'))
 
-
 def test_save_gives_up_after_repeated_file_sharing_violations(tmp_path, monkeypatch):
     from seu_reserve import state
     task = Task(tmp_path, 'test-user')
@@ -79,7 +80,6 @@ def test_save_gives_up_after_repeated_file_sharing_violations(tmp_path, monkeypa
         task.close()
     assert len(calls) == state.REPLACE_ATTEMPTS
     assert not list(tmp_path.glob('.task-*'))
-
 
 def test_task_lock_excludes_another_process_and_releases_on_close(tmp_path):
     script = """
@@ -103,7 +103,6 @@ task.close()
                              capture_output=True, text=True, timeout=10)
     assert resumed.returncode == 0, resumed.stderr
 
-
 @pytest.mark.parametrize('native_nofollow', [True, False])
 @pytest.mark.parametrize('existing_target', [True, False])
 def test_state_file_symlinks_are_rejected_without_changing_target(
@@ -113,7 +112,7 @@ def test_state_file_symlinks_are_rejected_without_changing_target(
     target = tmp_path / 'private'
     if existing_target:
         target.write_text('do not change')
-    link = tmp_path / 'events.log'
+    link = tmp_path / 'diagnostics.jsonl'
     try:
         link.symlink_to(target)
     except OSError:
@@ -126,11 +125,10 @@ def test_state_file_symlinks_are_rejected_without_changing_target(
     if existing_target:
         assert target.read_text() == 'do not change'
 
-
 @pytest.mark.skipif(sys.platform == 'win32', reason='Windows open handles prevent this replacement')
 def test_state_file_replaced_during_open_is_rejected(tmp_path, monkeypatch):
     monkeypatch.delattr(os, 'O_NOFOLLOW', raising=False)
-    path = tmp_path / 'events.log'
+    path = tmp_path / 'diagnostics.jsonl'
     original_open = os.open
     opened = []
     def replace_after_open(*args, **kwargs):
@@ -147,7 +145,6 @@ def test_state_file_replaced_during_open_is_rejected(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         os.fstat(opened[0])
 
-
 def test_device_fingerprint_is_generated_once_and_reused(tmp_path):
     value = load_or_create_device_fingerprint(tmp_path)
     assert value.startswith('stable_')
@@ -157,12 +154,10 @@ def test_device_fingerprint_is_generated_once_and_reused(tmp_path):
     # A new login (new process, same state dir) must send the same device identity.
     assert load_or_create_device_fingerprint(tmp_path) == value
 
-
 def test_device_fingerprint_creates_a_missing_state_directory(tmp_path):
     nested = tmp_path / 'a' / 'b'
     value = load_or_create_device_fingerprint(nested)
     assert (nested / FINGERPRINT_FILE).read_text() == value
-
 
 def test_device_fingerprint_regenerates_a_malformed_file(tmp_path):
     path = tmp_path / FINGERPRINT_FILE
@@ -171,7 +166,6 @@ def test_device_fingerprint_regenerates_a_malformed_file(tmp_path):
     assert value != 'PRIVATE not a valid fingerprint'
     assert FINGERPRINT_PATTERN.fullmatch(value)
     assert path.read_text() == value
-
 
 def test_device_fingerprint_returns_a_generated_value_when_it_cannot_persist(tmp_path, monkeypatch):
     from seu_reserve import state
@@ -184,14 +178,12 @@ def test_device_fingerprint_returns_a_generated_value_when_it_cannot_persist(tmp
     assert value.startswith('stable_') and FINGERPRINT_PATTERN.fullmatch(value)
     assert not (tmp_path / FINGERPRINT_FILE).exists()
 
-
 def test_device_fingerprint_survives_an_unusable_state_directory(tmp_path):
     # A path that exists but is not a directory must not fail the login attempt.
     directory = tmp_path / 'not-a-directory'
     directory.write_text('file')
     value = load_or_create_device_fingerprint(directory)
     assert value.startswith('stable_') and FINGERPRINT_PATTERN.fullmatch(value)
-
 
 def test_device_fingerprint_rejects_a_symlink_without_touching_its_target(tmp_path):
     target = tmp_path / 'private'
@@ -208,7 +200,6 @@ def test_device_fingerprint_rejects_a_symlink_without_touching_its_target(tmp_pa
     assert target.read_text() == 'do not change'
     assert link.is_symlink()
 
-
 def school_trust_cookies():
     return [
         dict(name='TGT', value='tgt-value', domain='auth.seu.edu.cn', path='/',
@@ -216,7 +207,6 @@ def school_trust_cookies():
         dict(name='JSESSIONID', value='jsession-value', domain='ehall.seu.edu.cn', path='/',
              secure=False, expires=time.time() + 3600),
     ]
-
 
 def test_trust_cookies_round_trip_with_only_fixed_fields(tmp_path):
     cookies = school_trust_cookies()
@@ -229,7 +219,6 @@ def test_trust_cookies_round_trip_with_only_fixed_fields(tmp_path):
     assert stored[0] == cookies[0]
     assert stored[1]['secure'] is False and stored[1]['expires'] > time.time()
 
-
 def test_trust_cookies_overwrite_atomically_and_leave_no_temp_files(tmp_path):
     save_trust_cookies(tmp_path, school_trust_cookies(), account='10001')
     replacement = [dict(name='CASTGC', value='new-ticket', domain='.seu.edu.cn', path='/',
@@ -237,7 +226,6 @@ def test_trust_cookies_overwrite_atomically_and_leave_no_temp_files(tmp_path):
     assert save_trust_cookies(tmp_path, replacement, account='10001') == 1
     assert load_trust_cookies(tmp_path, account='10001') == replacement
     assert not list(tmp_path.glob('.trust-cookies-*'))
-
 
 def test_trust_cookies_retry_a_transient_windows_replace_failure(tmp_path, monkeypatch):
     from seu_reserve import state
@@ -255,7 +243,6 @@ def test_trust_cookies_retry_a_transient_windows_replace_failure(tmp_path, monke
     assert len(calls) == 2
     assert len(load_trust_cookies(tmp_path, account='10001')) == 2
 
-
 def test_trust_cookies_swallow_write_errors_and_clean_up(tmp_path, monkeypatch):
     from seu_reserve import state
 
@@ -266,7 +253,6 @@ def test_trust_cookies_swallow_write_errors_and_clean_up(tmp_path, monkeypatch):
     assert save_trust_cookies(tmp_path, school_trust_cookies(), account='10001') == 0
     assert not (tmp_path / TRUST_COOKIES_FILE).exists()
     assert not list(tmp_path.glob('.trust-cookies-*'))
-
 
 def test_trust_cookies_drop_expired_and_skip_invalid_entries(tmp_path):
     expired = dict(name='TGT', value='stale', domain='auth.seu.edu.cn', path='/',
@@ -283,7 +269,6 @@ def test_trust_cookies_drop_expired_and_skip_invalid_entries(tmp_path):
         {'name': 42, 'value': 'x', 'domain': 'a', 'path': '/', 'secure': False, 'expires': None}]}))
     assert load_trust_cookies(tmp_path, account='10001') == []
 
-
 def test_trust_cookies_corrupt_or_non_list_file_is_ignored(tmp_path):
     path = tmp_path / TRUST_COOKIES_FILE
     path.write_text('PRIVATE not json')
@@ -293,10 +278,127 @@ def test_trust_cookies_corrupt_or_non_list_file_is_ignored(tmp_path):
     assert load_trust_cookies(tmp_path, account='10001') == []
     assert load_trust_cookies(tmp_path / 'missing', account='10001') == []
 
-
 def test_bound_trust_cookies_never_load_without_the_owning_account(tmp_path):
     cookie = school_trust_cookies()[0]
     save_trust_cookies(tmp_path, [cookie], account='10001')
     assert load_trust_cookies(tmp_path) == []
     assert load_trust_cookies(tmp_path, account='10002') == []
     assert load_trust_cookies(tmp_path, account='10001') == [cookie]
+
+@pytest.mark.parametrize('code', [None, False, True, '1'])
+@pytest.mark.parametrize('message', ['验证码错误', '名额已满'])
+def test_malformed_submission_reply_does_not_lock_or_confirm(tmp_path, code, message):
+    school = School()
+    school.activities = [lecture(), lecture('two')]
+    reply = {'msg': message} if code is None else {'code': code, 'msg': message}
+    school.submit_replies = [reply] * 8
+    assert execute(school, tmp_path) == 130
+    assert school.submitted == ['one']
+    saved = saved_task(tmp_path)
+    assert saved['status'] == 'scanning' and saved['activity'] == ''
+    assert not saved['confirmed_reservations']
+    submission = next(entry for entry in saved['run_log'] if entry['kind'] == 'submission')
+    assert submission['outcome'] in ('captcha_wrong', 'rejected')
+
+@pytest.mark.parametrize('version', [1, 2, 4])
+def test_old_or_unknown_task_versions_are_rejected_without_overwriting(tmp_path, version):
+    school = School()
+    assert execute(school, tmp_path) == 130
+    path = tmp_path / 'task.json'
+    saved = saved_task(tmp_path)
+    saved['version'] = version
+    path.write_text(json.dumps(saved))
+    before = path.read_bytes()
+    school.requests.clear()
+    assert execute(school, tmp_path) == 1
+    assert path.read_bytes() == before
+    assert not school.requests and not task_running(tmp_path)
+
+@pytest.mark.parametrize('field, value', [
+    ('last_mail_at', -1),
+    ('last_mail_status', 'PRIVATE unknown'),
+    ('last_mail_error', 'PRIVATE unknown'),
+    ('last_mail_event', 'PRIVATE unknown'),
+    ('last_mail_duration_seconds', -1),
+])
+def test_invalid_mail_history_is_rejected_without_overwriting_task(tmp_path, field, value):
+    school = School()
+    school.activities = [lecture()]
+    school.submit_replies = [{}]
+    assert execute(school, tmp_path) == 130
+    path = tmp_path / 'task.json'
+    saved = saved_task(tmp_path)
+    saved['health'][field] = value
+    path.write_text(json.dumps(saved))
+    before = path.read_bytes()
+    school.requests.clear()
+    assert execute(school, tmp_path) == 1
+    assert path.read_bytes() == before
+    assert not school.requests and not task_running(tmp_path)
+
+@pytest.mark.parametrize('field, value', [
+    ('query_failure_since', -1),
+    ('step_failure_since', 1e20),
+    ('alerts', {'unknown_event': 1000}),
+    ('selection', {'updated_at': 'not-a-time', 'activities': []}),
+    ('selection', {'updated_at': 0, 'activities': 'not-a-list'}),
+    ('confirmed_reservations', {'one': {'start': 2.0, 'end': 1.0}}),
+    ('confirmed_reservations', {'one': {'start': 'not-a-time', 'end': 2.0}}),
+    ('activities_snapshot', {'at': 'not-a-time', 'rows': []}),
+    ('my_activities_snapshot', {'at': 0, 'rows': ['not-a-row']}),
+    ('run_log', [{'at': 'not-a-time', 'kind': 'task'}]),
+    ('run_log', 'not-a-list'),
+    ('school_responses', {'unknown.do': {'at': 0, 'http_status': 200,
+                                        'body_complete': True, 'body': {}}}),
+])
+def test_invalid_task_fields_are_rejected_without_overwriting(tmp_path, field, value):
+    school = School()
+    assert execute(school, tmp_path) == 130
+    path = tmp_path / 'task.json'
+    saved = saved_task(tmp_path)
+    saved[field] = value
+    path.write_text(json.dumps(saved))
+    before = path.read_bytes()
+    school.requests.clear()
+    assert execute(school, tmp_path) == 1
+    assert path.read_bytes() == before
+    assert not school.requests and not task_running(tmp_path)
+
+@pytest.mark.parametrize('message', ['人数已满', '该活动不可预约'])
+def test_unavailable_message_variants_do_not_stay_active(tmp_path, message):
+    school = School()
+    school.activities = [lecture()]
+    school.submit_replies = [{'code': -1, 'msg': message}]
+    assert execute(school, tmp_path) == 130
+    saved = saved_task(tmp_path)
+    assert saved['status'] == 'scanning' and not saved['activity']
+    assert not saved['confirmed_reservations']
+    submission = next(entry for entry in saved['run_log'] if entry['kind'] == 'submission')
+    assert submission['outcome'] == 'rejected'
+    assert submission['message'] == message
+
+def test_rate_limited_read_is_an_ordinary_failure_without_a_persisted_wait(tmp_path):
+    class ThrottledSchool(School):
+        def request(self, method, url, **kwargs):
+            response = super().request(method, url, **kwargs)
+            if url.endswith('queryActivityList.do'):
+                response.status_code = 429
+                response.headers['Retry-After'] = '600'
+            return response
+
+    delays = []
+
+    def stop(seconds):
+        delays.append(seconds)
+        raise KeyboardInterrupt
+
+    assert execute(ThrottledSchool(), tmp_path, sleep=stop, clock=lambda: 1000) == 130
+    saved = saved_task(tmp_path)
+    assert saved['status'] == 'scanning'
+    # 429 is a plain http_failure: one normal-cadence wait, never a persisted rate-limit pause.
+    assert delays and max(delays) <= 6.5
+    assert saved['health']['last_error'] == 'http_failure'
+    assert 'retry_at' not in saved and 'retry_server' not in saved
+    assert 'cooldowns' not in saved and 'pending' not in saved and 'holds' not in saved
+    errors = [entry for entry in saved['run_log'] if entry['kind'] == 'request_error']
+    assert any(entry.get('http_status') == 429 for entry in errors)

@@ -1,4 +1,4 @@
-"""Offline authenticated console checks, using synthetic school responses only."""
+"""Offline authenticated console, admin auth, manager supervision, and security regressions."""
 
 import hashlib
 import json
@@ -8,102 +8,27 @@ import re
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
-from seu_reserve.accounts import AccountInput, Accounts, account_environ
-from seu_reserve.admin import COOKIE_NAME, SESSION_SECONDS, hash_password
+from seu_reserve.accounts import Accounts, account_environ
+from seu_reserve.admin import Administrators, COOKIE_NAME, HASH_PATTERN, LocalSessionAuth, SESSION_SECONDS, hash_password
+from seu_reserve.config import AppConfig, ConfigStore, DataLocation
 from seu_reserve.manager import Manager
-from seu_reserve.state import Task
+from seu_reserve.state import Task, task_running
 from seu_reserve.web import create_app, main
 
-SECRET = 'synthetic-school-secret'
-ADMIN_PASSWORD = 'synthetic-admin-password'
-ADMIN_SHARED = {'SEU_WEB_ADMINS': json.dumps({'admin': hash_password(ADMIN_PASSWORD)})}
-CAMPUSES = ['九龙湖校区', '四牌楼校区', '丁家桥校区', '无锡校区', '苏州校区']
-MAIL_SHARED = {'SMTP_HOST': 'smtp.example.com', 'SMTP_PORT': '465',
-               'SMTP_USERNAME': 'sender@example.com', 'SMTP_PASSWORD': 'synthetic-mail-secret',
-               'MAIL_FROM': 'sender@example.com'}
-
-
-def account_data(number='10001', **changes):
-    return AccountInput(username=number, name='测试账号 ' + number, password=SECRET, **changes)
-
-
-class FakeProcess:
-    def __init__(self, **kwargs):
-        self.alive = False
-        self.args = kwargs['args']
-
-    def start(self):
-        self.alive = True
-
-    def is_alive(self):
-        return self.alive
-
-    def join(self, timeout=None):
-        if self.args[-1].is_set():
-            self.alive = False
-
-    def terminate(self):
-        self.alive = False
-
-    kill = terminate
-
-    def close(self):
-        pass
-
-
-class FakeQueue(queue.Queue):
-    def close(self):
-        pass
-
-
-class FakeContext:
-    Queue = FakeQueue
-    Event = threading.Event
-    Process = FakeProcess
-
-
-def make_manager(accounts, shared=None, clock=None):
-    manager = Manager(accounts, {} if shared is None else shared) if clock is None else \
-        Manager(accounts, {} if shared is None else shared, clock=clock)
-    manager.context = FakeContext()
-    return manager
-
-
-@contextmanager
-def web_client(tmp_path, shared=None, *, authenticated=True):
-    accounts = Accounts(tmp_path / 'data')
-    manager = make_manager(accounts, shared)
-    with TestClient(create_app(accounts, {**ADMIN_SHARED, **(shared or {})}, manager=manager),
-                    base_url='http://testserver') as client:
-        if authenticated:
-            login = client.post('/api/login', json={'username': 'admin', 'password': ADMIN_PASSWORD})
-            assert login.status_code == 200
-            client.headers['X-CSRF-Token'] = login.json()['csrf']
-        yield client, accounts, manager
-
+from fakes import (ADMIN_MAP, ADMIN_PASSWORD, CAMPUSES, MAIL_SHARED, SECRET,
+                   account_data, make_config_store, make_manager, until, web_client)
 
 @pytest.fixture
 def web(tmp_path):
     with web_client(tmp_path) as value:
         yield value
-
-
-def until(check, timeout=20):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check():
-            return
-        time.sleep(.03)
-    raise AssertionError('offline worker did not reach its expected state')
-
 
 def assert_hardened(response):
     assert response.headers['cache-control'] == 'no-store'
@@ -117,7 +42,6 @@ def assert_hardened(response):
     assert csp.startswith("default-src 'self'; script-src 'self'")
     assert "require-trusted-types-for 'script'" in csp
     assert 'strict-transport-security' not in response.headers
-
 
 def test_authenticated_meta_and_public_login_view(web):
     client, _, _ = web
@@ -139,7 +63,6 @@ def test_authenticated_meta_and_public_login_view(web):
     assert client.post('/api/login', json={}).status_code == 422
     assert client.get('/api/session').json()['username'] == 'admin'
     assert client.get('/docs').status_code == 404
-
 
 def test_page_has_fixed_areas_and_the_sms_challenge_modal(web):
     client, _, _ = web
@@ -167,7 +90,6 @@ def test_page_has_fixed_areas_and_the_sms_challenge_modal(web):
     for marker in ('id="send-sms"', 'id="sms-code"', 'id="answer-button"',
                    '发送／重发短信', '暂时关闭', '切回该账号时会再次弹出'):
         assert marker in page
-
 
 def test_web_sms_challenge_flow_uses_the_answer_route(web):
     client, accounts, manager = web
@@ -202,7 +124,6 @@ def test_web_sms_challenge_flow_uses_the_answer_route(web):
     assert answered.status_code == 200
     assert worker.commands.get_nowait() == {'id': challenge, 'answer': '654321'}
 
-
 def test_authenticated_requests_never_echo_credentials(web):
     client, _, _ = web
     assert client.get('/api/accounts').json() == []
@@ -218,7 +139,6 @@ def test_authenticated_requests_never_echo_credentials(web):
     assert invalid.json() == {'detail': 'invalid_request'}
     assert SECRET not in invalid.text
     assert_hardened(invalid)
-
 
 def test_non_get_requests_enforce_origin_content_type_and_length(web):
     client, _, _ = web
@@ -242,7 +162,6 @@ def test_non_get_requests_enforce_origin_content_type_and_length(web):
     # A curl-style client sends no Origin header and must still work; GET has no body checks.
     assert client.post('/api/accounts', json=account_data('10002').model_dump()).status_code == 201
     assert client.get('/api/accounts').status_code == 200
-
 
 def test_account_crud_identity_restart_and_delete_clears_checkpoint(web):
     client, accounts, manager = web
@@ -271,7 +190,6 @@ def test_account_crud_identity_restart_and_delete_clears_checkpoint(web):
     assert accounts.list() == []
     assert not accounts.state_dir(identifier).exists()
 
-
 def test_mail_is_scoped_to_account_and_invalid_configuration_blocks_start(tmp_path):
     shared = {'SMTP_USERNAME': 'sender@qq.com', 'SMTP_PASSWORD': 'synthetic-mail-secret',
               'MAIL_TO': 'wrong@example.com'}
@@ -290,7 +208,6 @@ def test_mail_is_scoped_to_account_and_invalid_configuration_blocks_start(tmp_pa
         assert manager.workers == {}
         assert broken_accounts.get(broken['id'])['desired'] is False
 
-
 def test_mail_toggle_and_test_message(tmp_path, monkeypatch):
     import seu_reserve.manager as module
     sent = []
@@ -308,7 +225,6 @@ def test_mail_toggle_and_test_message(tmp_path, monkeypatch):
         assert client.put('/api/accounts/' + identifier, json=payload).status_code == 200
         disabled = client.post(f'/api/accounts/{identifier}/test-mail', json={})
         assert disabled.status_code == 409 and disabled.json()['detail'] == 'mail_disabled'
-
 
 def test_restart_budget_and_fatal_errors(tmp_path):
     accounts = Accounts(tmp_path)
@@ -332,7 +248,14 @@ def test_restart_budget_and_fatal_errors(tmp_path):
     manager.tick()
     assert not manager.workers and not manager.retry_at
     assert accounts.get(account['id'])['error'] == 'authentication_rejected'
-
+    manager.start(account['id'])
+    worker = manager.workers[account['id']]
+    worker.updates.put(dict(type='finished', result=1, reason='violation_restricted'))
+    worker.process.alive = False
+    manager.tick()
+    assert not manager.workers and not manager.retry_at
+    assert not accounts.get(account['id'])['desired']
+    assert accounts.get(account['id'])['error'] == 'violation_restricted'
 
 def test_stable_run_resets_restart_budget_and_shutdown_preserves_intent(tmp_path):
     accounts = Accounts(tmp_path)
@@ -355,7 +278,6 @@ def test_stable_run_resets_restart_budget_and_shutdown_preserves_intent(tmp_path
         assert not accounts.get(account['id'])['desired']
     finally:
         restored.close()
-
 
 def test_start_failure_during_retry_keeps_desired_intent_and_exhausts_budget(tmp_path, monkeypatch):
     accounts = Accounts(tmp_path)
@@ -386,7 +308,6 @@ def test_start_failure_during_retry_keeps_desired_intent_and_exhausts_budget(tmp
     finally:
         manager.close()
 
-
 def test_start_failure_during_open_keeps_desired_intent(tmp_path, monkeypatch):
     accounts = Accounts(tmp_path)
     account = accounts.create(account_data())
@@ -408,7 +329,6 @@ def test_start_failure_during_open_keeps_desired_intent(tmp_path, monkeypatch):
         manager.close()
     assert accounts.get(account['id'])['desired'] is True
 
-
 def test_start_does_not_launch_worker_when_saving_intent_fails(tmp_path, monkeypatch):
     accounts = Accounts(tmp_path)
     identifier = accounts.create(account_data())['id']
@@ -427,7 +347,6 @@ def test_start_does_not_launch_worker_when_saving_intent_fails(tmp_path, monkeyp
     finally:
         manager.close()
 
-
 def test_manual_launch_failure_restores_prior_start_intent(tmp_path, monkeypatch):
     accounts = Accounts(tmp_path)
     identifier = accounts.create(account_data())['id']
@@ -442,7 +361,6 @@ def test_manual_launch_failure_restores_prior_start_intent(tmp_path, monkeypatch
         manager.start(identifier)
     account = accounts.get(identifier)
     assert account['desired'] is False and account['error'] == 'restart_exhausted'
-
 
 @pytest.mark.parametrize('reason', ['account_already_running', 'service_stopping'])
 def test_benign_start_failures_do_not_change_desired_intent(tmp_path, monkeypatch, reason):
@@ -463,7 +381,6 @@ def test_benign_start_failures_do_not_change_desired_intent(tmp_path, monkeypatc
     finally:
         manager.close()
 
-
 def test_alert_after_delete_does_not_send_or_recreate_state(tmp_path, monkeypatch):
     import seu_reserve.manager as module
     accounts = Accounts(tmp_path)
@@ -476,7 +393,6 @@ def test_alert_after_delete_does_not_send_or_recreate_state(tmp_path, monkeypatc
     manager._alert(account)
     assert sent == []
     assert not accounts.state_dir(account['id']).exists()
-
 
 def test_closed_manager_does_not_send_alerts(tmp_path, monkeypatch):
     import seu_reserve.manager as module
@@ -494,7 +410,6 @@ def test_closed_manager_does_not_send_alerts(tmp_path, monkeypatch):
     manager._alert(account)
     assert sent == []
 
-
 def test_second_manager_on_the_same_data_root_is_rejected(tmp_path):
     accounts = Accounts(tmp_path)
     first = make_manager(accounts)
@@ -505,7 +420,6 @@ def test_second_manager_on_the_same_data_root_is_rejected(tmp_path):
             second.open()
     finally:
         first.close()
-
 
 def test_state_dir_rejects_malformed_names_and_links(tmp_path):
     accounts = Accounts(tmp_path / 'data')
@@ -528,7 +442,6 @@ def test_state_dir_rejects_malformed_names_and_links(tmp_path):
     with pytest.raises(ValueError):
         accounts.state_dir(identifier)
 
-
 def synthetic_worker(account, root, shared, commands, updates, stopped):
     directory = Path(root) / 'accounts' / account['id']
     task = Task(directory, account['username'])
@@ -544,7 +457,6 @@ def synthetic_worker(account, root, shared, commands, updates, stopped):
             updates.put(dict(type='challenge_clear', id=challenge))
     task.close()
     updates.put(dict(type='finished', result=130, reason='stopped'))
-
 
 def test_ten_real_spawned_processes_are_isolated(tmp_path):
     accounts = Accounts(tmp_path)
@@ -576,10 +488,9 @@ def test_ten_real_spawned_processes_are_isolated(tmp_path):
     finally:
         manager.close()
 
-
 def test_stop_during_a_round_is_observed_at_the_next_round(tmp_path):
     from seu_reserve.app import Settings, run
-    from test_app import School, lecture
+    from fakes import School, lecture
     stopping = [False]
 
     class StoppingSchool(School):
@@ -598,7 +509,6 @@ def test_stop_during_a_round_is_observed_at_the_next_round(tmp_path):
     # list request is in flight is observed at the next round, not inside this one.
     assert result == 130 and school.submitted == ['one']
     assert json.loads((tmp_path / 'task.json').read_text())['status'] == 'scanning'
-
 
 def test_parallel_start_cannot_overtake_configuration_restart(tmp_path):
     accounts = Accounts(tmp_path)
@@ -639,17 +549,16 @@ def test_parallel_start_cannot_overtake_configuration_restart(tmp_path):
     assert len(manager.workers) == 1
     manager.close()
 
-
 def test_real_engine_sms_bridge_uses_the_current_account_challenge(tmp_path, monkeypatch):
     import seu_reserve.manager as module
     from seu_reserve.app import run
-    from test_app import School, interrupted
+    from fakes import School, interrupted
     accounts = Accounts(tmp_path)
     account = accounts.create(account_data('test-user'))
     commands, updates, stopped = queue.Queue(), queue.Queue(), threading.Event()
     school = School(sms=True)
     monkeypatch.setattr(module.signal, 'signal', lambda *args: None)
-    monkeypatch.setattr('seu_reserve.cli.load_recognizer', lambda: lambda _: '1234')
+    monkeypatch.setattr('seu_reserve.app.load_recognizer', lambda: lambda _: '1234')
     monkeypatch.setattr(module, 'run', lambda settings, **kwargs: run(settings, session=school,
         sleep=interrupted, background_poller=False, **kwargs))
     seen = []
@@ -670,7 +579,6 @@ def test_real_engine_sms_bridge_uses_the_current_account_challenge(tmp_path, mon
     assert school.sms_sends == 1 and school.authenticated and len(set(seen)) == 2
     assert '654321' not in (accounts.state_dir(account['id']) / 'runner.log').read_text()
 
-
 def test_shutdown_reaps_all_children_even_when_catalogue_is_unavailable(tmp_path, monkeypatch):
     accounts = Accounts(tmp_path)
     manager = make_manager(accounts)
@@ -689,7 +597,6 @@ def test_shutdown_reaps_all_children_even_when_catalogue_is_unavailable(tmp_path
     manager.close()
     assert not manager.workers and all(not process.alive for process in processes)
 
-
 def test_corrupt_task_stops_before_ocr_and_does_not_enter_restart_loop(tmp_path, monkeypatch):
     import seu_reserve.manager as module
     accounts = Accounts(tmp_path)
@@ -702,7 +609,7 @@ def test_corrupt_task_stops_before_ocr_and_does_not_enter_restart_loop(tmp_path,
     def unexpected():
         raise AssertionError('OCR must not load for invalid state')
 
-    monkeypatch.setattr('seu_reserve.cli.load_recognizer', unexpected)
+    monkeypatch.setattr('seu_reserve.app.load_recognizer', unexpected)
     updates = queue.Queue()
     module.worker_main(account, str(tmp_path), {}, queue.Queue(), updates, threading.Event())
     result = updates.get_nowait()
@@ -714,7 +621,6 @@ def test_corrupt_task_stops_before_ocr_and_does_not_enter_restart_loop(tmp_path,
     worker.process.alive = False
     manager.tick()
     assert not manager.retry_at and not accounts.get(account['id'])['desired']
-
 
 def test_supervisor_alert_is_once_per_task_and_uses_account_recipient(tmp_path, monkeypatch):
     import seu_reserve.manager as module
@@ -732,15 +638,16 @@ def test_supervisor_alert_is_once_per_task_and_uses_account_recipient(tmp_path, 
     assert sent == [('only@example.com', 'task_failed')]
     assert accounts.checkpoint(account['id'])['health']['last_mail_status'] == 'accepted'
 
-
 def test_plain_http_round_trip_with_login(tmp_path):
     import requests
     import uvicorn
-    accounts = Accounts(tmp_path / 'data')
-    app = create_app(accounts, ADMIN_SHARED)
-    config = uvicorn.Config(app, host='127.0.0.1', port=0, log_level='critical', access_log=False,
-                            timeout_graceful_shutdown=1)
-    server = uvicorn.Server(config)
+    root = tmp_path / 'data'
+    store, config = make_config_store(root, mode='server')
+    accounts = Accounts(root)
+    app = create_app(accounts, store, config=config)
+    uv_config = uvicorn.Config(app, host='127.0.0.1', port=0, log_level='critical', access_log=False,
+                               timeout_graceful_shutdown=1)
+    server = uvicorn.Server(uv_config)
     sock = socket.socket()
     sock.bind(('127.0.0.1', 0))
     address = f'http://127.0.0.1:{sock.getsockname()[1]}'
@@ -768,34 +675,41 @@ def test_plain_http_round_trip_with_login(tmp_path):
         sock.close()
     assert not thread.is_alive()
 
-
-def test_main_reports_safe_configuration_reasons(tmp_path, capsys):
-    config = tmp_path / '.env'
-    config.write_text('SEU_WEB_PORT=0\nSEU_DATA_DIR=data\n', encoding='utf-8')
-    assert main(['--config', str(config)]) == 1
-    assert 'reason=invalid_port' in capsys.readouterr().out
-    assert not (tmp_path / 'data').exists()
-    config.write_text('SEU_DATA_DIR=\nSEU_WEB_PORT=8080\n', encoding='utf-8')
-    assert main(['--config', str(config)]) == 1
-    assert 'reason=invalid_data_directory' in capsys.readouterr().out
-    config.write_text('SEU_UNKNOWN_WEB_FIELD=1\n', encoding='utf-8')
-    assert main(['--config', str(config)]) == 1
-    assert 'reason=unknown_configuration_key' in capsys.readouterr().out
-
-
-def test_main_reports_held_manager_lock(tmp_path, capfd):
+def test_main_reports_safe_configuration_reasons(tmp_path, capsys, monkeypatch):
+    import seu_reserve.web as web_module
     root = tmp_path / 'data'
+    root.mkdir()
+    monkeypatch.setattr(web_module, 'resolve_data_dir', lambda: DataLocation(root, 'portable'))
+    cfg = root / 'config.json'
+
+    cfg.write_text(json.dumps({'version': 1, 'mode': 'local', 'port': 0}), encoding='utf-8')
+    assert main([]) == 1
+    assert 'reason=invalid_port' in capsys.readouterr().out
+    assert not (root / 'accounts.sqlite3').exists()
+
+    cfg.write_text(json.dumps({'version': 1, 'mode': 'local', 'host': '0.0.0.0'}), encoding='utf-8')
+    assert main([]) == 1
+    assert 'reason=local_mode_requires_loopback' in capsys.readouterr().out
+
+    cfg.write_text(json.dumps({'version': 1, 'unknown_field': 'SIMULATED_SECRET'}), encoding='utf-8')
+    assert main([]) == 1
+    output = capsys.readouterr().out
+    assert 'reason=unknown_configuration_key' in output
+    assert 'SIMULATED_SECRET' not in output
+
+def test_main_reports_held_manager_lock(tmp_path, capfd, monkeypatch):
+    import seu_reserve.web as web_module
+    root = tmp_path / 'data'
+    make_config_store(root, mode='server', host='127.0.0.1', port=18731)
     accounts = Accounts(root)
     holder = make_manager(accounts)
     holder.open()
     try:
-        config = tmp_path / '.env'
-        config.write_text('SEU_DATA_DIR=data\nSEU_WEB_HOST=127.0.0.1\nSEU_WEB_PORT=18731\nSEU_WEB_ADMINS=' + ADMIN_SHARED['SEU_WEB_ADMINS'] + '\n',
-                          encoding='utf-8')
+        monkeypatch.setattr(web_module, 'resolve_data_dir', lambda: DataLocation(root, 'portable'))
         result = {}
 
         def run_main():
-            result['code'] = main(['--config', str(config)])
+            result['code'] = main([])
 
         thread = threading.Thread(target=run_main, daemon=True)
         thread.start()
@@ -805,7 +719,6 @@ def test_main_reports_held_manager_lock(tmp_path, capfd):
         assert 'reason=manager_already_running' in capfd.readouterr().out
     finally:
         holder.close()
-
 
 def test_delete_refuses_while_another_writer_holds_the_checkpoint(tmp_path):
     accounts = Accounts(tmp_path / 'data')
@@ -821,7 +734,6 @@ def test_delete_refuses_while_another_writer_holds_the_checkpoint(tmp_path):
         assert (directory / 'task.json').exists()
     finally:
         task.close()
-
 
 def test_delete_marks_tombstone_and_holds_lock_through_cleanup(tmp_path, monkeypatch):
     from seu_reserve import accounts as module
@@ -848,7 +760,6 @@ def test_delete_marks_tombstone_and_holds_lock_through_cleanup(tmp_path, monkeyp
     assert accounts.list() == []
     assert not directory.exists()
 
-
 def test_read_only_account_environ_skips_mail_validation(tmp_path):
     accounts = Accounts(tmp_path / 'data')
     account = accounts.create(account_data(recipient='dest@example.com', mail_enabled=True))
@@ -857,7 +768,6 @@ def test_read_only_account_environ_skips_mail_validation(tmp_path):
     env = account_environ(account, {}, mail=False)
     assert env['SEU_USERNAME'] == '10001' and env['SEU_PASSWORD'] == SECRET
     assert not any(key.startswith(('SMTP_', 'MAIL_')) for key in env)
-
 
 def test_delete_locks_before_a_missing_checkpoint(tmp_path, monkeypatch):
     from seu_reserve import accounts as module
@@ -881,11 +791,10 @@ def test_delete_locks_before_a_missing_checkpoint(tmp_path, monkeypatch):
     assert accounts.list() == []
     assert not directory.exists()
 
-
 @pytest.mark.parametrize('plaintext', [False, True])
 def test_anonymous_access_csrf_logout_and_expiry(tmp_path, plaintext):
-    shared = {'SEU_WEB_ADMINS': json.dumps({'admin': ADMIN_PASSWORD})} if plaintext else ADMIN_SHARED
-    with web_client(tmp_path, shared, authenticated=False) as (client, accounts, manager):
+    admins = {'admin': ADMIN_PASSWORD} if plaintext else None
+    with web_client(tmp_path, authenticated=False, admins=admins) as (client, accounts, manager):
         assert client.get('/').status_code == 200
         for path in ('meta', 'accounts', 'session'):
             denied = client.get('/api/' + path)
@@ -910,7 +819,6 @@ def test_anonymous_access_csrf_logout_and_expiry(tmp_path, plaintext):
         auth.sessions[token]['expires'] = 0
         assert client.get('/api/accounts').status_code == 401
 
-
 def test_stale_configuration_does_not_stop_or_overwrite_running_account(web):
     client, accounts, manager = web
     payload = account_data().model_dump()
@@ -926,7 +834,6 @@ def test_stale_configuration_does_not_stop_or_overwrite_running_account(web):
     assert rejected.status_code == 409 and rejected.json()['detail'] == 'configuration_conflict'
     assert manager.workers[identifier] is worker and worker.process.is_alive()
     assert accounts.get(identifier)['name'] == 'first update'
-
 
 def test_snapshot_exposes_only_the_five_read_only_areas(tmp_path):
     accounts = Accounts(tmp_path)
@@ -983,7 +890,6 @@ def test_snapshot_exposes_only_the_five_read_only_areas(tmp_path):
     assert other['activities'] is None and other['my_activities'] is None
     assert other['run_log'] == [] and other['school_responses'] == {}
 
-
 def test_existing_catalogue_gains_revision_without_touching_checkpoint(tmp_path):
     accounts = Accounts(tmp_path)
     account = accounts.create(account_data())
@@ -1000,15 +906,15 @@ def test_existing_catalogue_gains_revision_without_touching_checkpoint(tmp_path)
     assert reopened.get(account['id'])['password'] == SECRET
     assert (accounts.state_dir(account['id']) / 'task.json').read_bytes() == before
 
-
 def test_web_without_admin_configuration_refuses_before_creating_data(tmp_path, capsys, monkeypatch):
-    monkeypatch.delenv('SEU_WEB_ADMINS', raising=False)
-    config = tmp_path / '.env'
-    config.write_text('SEU_DATA_DIR=data\n')
-    assert main(['--config', str(config)]) == 1
+    import seu_reserve.web as web_module
+    root = tmp_path / 'data'
+    root.mkdir()
+    (root / 'config.json').write_text(json.dumps({'version': 1, 'mode': 'server', 'admins': {}}), encoding='utf-8')
+    monkeypatch.setattr(web_module, 'resolve_data_dir', lambda: DataLocation(root, 'portable'))
+    assert main([]) == 1
     assert 'reason=admin_configuration_invalid' in capsys.readouterr().out
-    assert not (tmp_path / 'data').exists()
-
+    assert not (root / 'accounts.sqlite3').exists()
 
 def test_snapshot_views_are_local_snapshots_independent_of_health(tmp_path):
     accounts = Accounts(tmp_path)
@@ -1032,7 +938,7 @@ def test_snapshot_views_are_local_snapshots_independent_of_health(tmp_path):
         assert listed['my_activities']['at'] == now
         assert listed['my_activities']['rows'][0]['wid'] == 'booked'
         assert listed['activities'] is None
-        assert 'reservations' not in listed and 'protections' not in listed
+        assert 'reservations' not in listed and 'protections' not in listed and 'events' not in listed
 
         # A current error changes only health; the read-only views keep the school's last rows.
         task = Task(directory, account['username'])
@@ -1055,7 +961,6 @@ def test_snapshot_views_are_local_snapshots_independent_of_health(tmp_path):
     finally:
         manager.close()
 
-
 def test_console_reads_never_contact_the_school(web, monkeypatch):
     client, _, _ = web
     created = client.post('/api/accounts', json=account_data().model_dump())
@@ -1070,7 +975,6 @@ def test_console_reads_never_contact_the_school(web, monkeypatch):
     assert client.get('/api/meta').json()['campuses'] == CAMPUSES
     listed = client.get('/api/accounts')
     assert listed.status_code == 200 and listed.json()[0]['id'] == identifier
-
 
 def test_created_account_options_are_forced_to_the_managed_policy(web):
     client, accounts, _ = web
@@ -1090,7 +994,6 @@ def test_created_account_options_are_forced_to_the_managed_policy(web):
     assert all(saved['options'][key] is True for key in
                ('trust_device', 'prewarm', 'captcha_prefetch', 'mail_success'))
 
-
 @pytest.mark.parametrize('changes, status, detail', [
     ({'password': ''}, 409, 'password_required'),
     ({'recipient': 'not-an-address'}, 422, 'invalid_request'),
@@ -1105,7 +1008,6 @@ def test_account_input_validation_never_writes_a_partial_account(web, changes, s
     assert response.json() == {'detail': detail}
     assert accounts.list() == [] and manager.workers == {}
 
-
 def test_login_shell_and_assets_are_public(tmp_path):
     with web_client(tmp_path, authenticated=False) as (client, _, _):
         page = client.get('/')
@@ -1113,19 +1015,35 @@ def test_login_shell_and_assets_are_public(tmp_path):
         assert 'name="viewport"' in page.text
         assert 'id="confirm-dialog"' in page.text
         assert '尚未同步' in page.text
+        # Strict CSP sets style-src 'self' without 'unsafe-inline' on all responses (including
+        # /assets/*), so the dual-theme logos are pre-rendered 256x256 RGBA PNGs rather than the
+        # source Matplotlib SVGs that rely on inline <style>/style attributes.
+        logo_bytes = {}
         for path, media_type in (('/assets/app.js', 'text/javascript'),
                                  ('/assets/style.css', 'text/css'),
-                                 ('/assets/logo.png', 'image/png')):
+                                 ('/assets/logo.png', 'image/png'),
+                                 ('/assets/logo-dark.png', 'image/png')):
             asset = client.get(path)
             assert asset.status_code == 200
             assert asset.headers['content-type'].startswith(media_type)
-
+            if media_type == 'image/png':
+                logo_bytes[path] = asset.content
+        import io
+        from PIL import Image
+        assert logo_bytes['/assets/logo.png'] != logo_bytes['/assets/logo-dark.png']
+        for content in logo_bytes.values():
+            with Image.open(io.BytesIO(content)) as image:
+                assert image.size == (256, 256) and image.mode == 'RGBA'
+                for corner in ((0, 0), (255, 0), (0, 255), (255, 255)):
+                    assert image.getpixel(corner)[3] == 0
 
 def test_oversized_chunked_body_is_rejected_on_received_bytes(tmp_path):
     import uvicorn
 
-    accounts = Accounts(tmp_path / 'data')
-    app = create_app(accounts, ADMIN_SHARED)
+    root = tmp_path / 'data'
+    store, config = make_config_store(root, mode='server')
+    accounts = Accounts(root)
+    app = create_app(accounts, store, config=config)
     sock = socket.socket()
     sock.bind(('127.0.0.1', 0))
     port = sock.getsockname()[1]
@@ -1171,13 +1089,25 @@ def test_oversized_chunked_body_is_rejected_on_received_bytes(tmp_path):
         sock.close()
     assert not thread.is_alive()
 
-
 def test_frontend_modern_accessibility_dark_mode_and_asset_cleanup(web):
     client, _, _ = web
     assert client.get('/assets/landscape.png').status_code == 404
+    assert not (Path(__file__).resolve().parents[1] / 'scripts' / 'render_brand.py').exists()
 
     page = client.get('/').text
     assert '<meta name="color-scheme" content="light dark">' in page
+    assert '<link rel="icon" href="/assets/logo.png" type="image/png" sizes="256x256">' in page
+    assert '<link rel="icon" href="/assets/logo-dark.png" type="image/png" sizes="256x256" media="(prefers-color-scheme: dark)">' in page
+    assert page.count('<picture ') == 2 and page.count('srcset="/assets/logo-dark.png"') == 2
+    repo_url = 'https://github.com/MuZiJin701/seu-lecture-reserve-http'
+    login_section, dashboard_section = page.split('id="dashboard"', 1)
+    assert repo_url not in login_section
+    sidebar_section = dashboard_section.split('</aside>', 1)[0]
+    assert repo_url in sidebar_section
+    assert 'target="_blank" rel="noopener noreferrer"' in sidebar_section
+    assert 'GitHub 项目仓库' in sidebar_section
+    svg_fragment = sidebar_section.split('<svg', 1)[1].split('</svg>', 1)[0]
+    assert 'style=' not in svg_fragment and '<style' not in svg_fragment
     assert page.count('<main') == 1 and page.count('</main>') == 1
     assert 'popover="manual"' in page and 'id="toast-close"' in page
     assert '<form method="dialog"' in page
@@ -1198,6 +1128,7 @@ def test_frontend_modern_accessibility_dark_mode_and_asset_cleanup(web):
     assert '.response-summary::before' in css
     assert ':user-invalid' in css
     assert 'scrollbar-width' not in css
+    assert '--logo-plate' not in css
     assert not re.search(r'font-size\s*:\s*[^;}]*px', css, re.IGNORECASE)
 
     js = client.get('/assets/app.js').text
@@ -1206,3 +1137,705 @@ def test_frontend_modern_accessibility_dark_mode_and_asset_cleanup(web):
     assert 'challenge-status' in js
     assert 'busyActions' in js
     assert r'data:image\/(?:png|jpeg|gif|webp);base64,' in js and 'svg+xml' not in js
+
+@pytest.fixture(scope='module')
+def shared():
+    return {'alice': hash_password('synthetic-password')}
+
+def test_hash_has_random_salt_and_validates_password(shared):
+    first = shared['alice']
+    second = hash_password('synthetic-password')
+    assert first != second and HASH_PATTERN.fullmatch(second)
+    auth = Administrators(shared)
+    with pytest.raises(ValueError, match='login_rejected'):
+        auth.login('alice', 'wrong', 'local')
+    with pytest.raises(ValueError, match='login_rejected'):
+        auth.login('unknown', 'synthetic-password', 'local')
+    token, session = auth.login('alice', 'synthetic-password', 'local')
+    assert auth.session(token) == session and session['username'] == 'alice'
+
+@pytest.mark.parametrize('raw_admins', [{}, [], '{"a":""}', {'a': ''}, {'a': None},
+                                          {'a': 'x' * 1025}, {'a': 'pbkdf2_sha256$broken'}])
+def test_invalid_or_missing_admins_never_enable_anonymous_access(raw_admins):
+    with pytest.raises(ValueError, match='admin_configuration_invalid'):
+        Administrators(raw_admins)
+
+def test_plaintext_and_hash_admins_load_from_config_json_without_rewriting(tmp_path, shared):
+    password = "测试 # ${KEEP_LITERAL} $ space \"quote\" 'single' \\path"
+    admins = {'plain': password, 'alice': shared['alice']}
+    root = tmp_path / 'data'
+    root.mkdir()
+    config_path = root / 'config.json'
+    original = json.dumps({'version': 1, 'mode': 'server', 'admins': admins}, ensure_ascii=False, indent=2)
+    config_path.write_text(original, encoding='utf-8')
+    loaded, _ = ConfigStore(DataLocation(root, 'portable')).load()
+    auth = Administrators(loaded.admins)
+    assert all(HASH_PATTERN.fullmatch(value) for value in auth.admins.values())
+    assert auth.admins['plain'] != password and config_path.read_text(encoding='utf-8') == original
+    assert auth.login('plain', password, 'local')[1]['username'] == 'plain'
+    assert auth.login('alice', 'synthetic-password', 'local')[1]['username'] == 'alice'
+    with pytest.raises(ValueError, match='login_rejected'):
+        auth.login('plain', 'wrong', 'local')
+
+def test_fixed_expiry_multiple_browsers_logout_and_restart(shared):
+    now = [10.0]
+    auth = Administrators(shared, clock=lambda: now[0])
+    first, _ = auth.login('alice', 'synthetic-password', 'local')
+    second, _ = auth.login('alice', 'synthetic-password', 'local')
+    auth.logout(first)
+    assert auth.session(first) is None and auth.session(second) is not None
+    now[0] += SESSION_SECONDS - 1
+    assert auth.session(second) is not None
+    now[0] += 1
+    assert auth.session(second) is None
+    token, _ = auth.login('alice', 'synthetic-password', 'local')
+    assert Administrators(shared).session(token) is None
+    auth.clear()
+    assert auth.session(token) is None
+
+def test_login_attempts_are_bounded_and_cool_down(shared):
+    now = [1.0]
+    auth = Administrators(shared, clock=lambda: now[0])
+    for _ in range(5):
+        with pytest.raises(ValueError, match='login_rejected'):
+            auth.login('alice', 'wrong', 'local')
+    with pytest.raises(ValueError, match='login_rate_limited'):
+        auth.login('alice', 'synthetic-password', 'local')
+    now[0] += 60
+    assert auth.login('alice', 'synthetic-password', 'local')[0]
+
+def test_password_hash_command_needs_no_config(tmp_path, monkeypatch, capsys):
+    from seu_reserve import web
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(web, 'getpass', lambda label: 'synthetic-password')
+    assert web.main(['--hash-password']) == 0
+    output = capsys.readouterr().out.strip()
+    assert HASH_PATTERN.fullmatch(output) and 'synthetic-password' not in output
+    assert not list(tmp_path.iterdir())
+
+def test_repeated_successful_logins_never_consume_the_failure_budget(shared):
+    now = [100.0]
+    auth = Administrators(shared, clock=lambda: now[0])
+    tokens = [auth.login('alice', 'synthetic-password', 'local')[0] for _ in range(6)]
+    assert len(set(tokens)) == 6
+    assert not list(auth.attempts)
+
+def test_a_successful_login_clears_this_sources_failed_attempts(shared):
+    now = [100.0]
+    auth = Administrators(shared, clock=lambda: now[0])
+    for _ in range(4):
+        with pytest.raises(ValueError, match='login_rejected'):
+            auth.login('alice', 'wrong', 'local')
+    auth.login('alice', 'synthetic-password', 'local')
+    assert not any(address == 'local' for _, address in auth.attempts)
+    # Four failures before the success plus four after would exceed the cap if they were not reset.
+    for _ in range(4):
+        with pytest.raises(ValueError, match='login_rejected'):
+            auth.login('alice', 'wrong', 'local')
+    with pytest.raises(ValueError, match='login_rejected'):
+        auth.login('alice', 'wrong', 'local')
+    with pytest.raises(ValueError, match='login_rate_limited'):
+        auth.login('alice', 'synthetic-password', 'local')
+
+def test_global_failure_budget_refuses_a_brand_new_source(shared, monkeypatch):
+    import seu_reserve.admin as module
+    # 600k PBKDF2 rounds per attempt would make 100 real failures take tens of seconds; the
+    # counting logic is what this test pins, the digest comparison is covered elsewhere.
+    monkeypatch.setattr(module.hashlib, 'pbkdf2_hmac', lambda *args: b'\x00' * 32)
+    now = [10.0]
+    auth = Administrators(shared, clock=lambda: now[0])
+    for index in range(100):
+        with pytest.raises(ValueError, match='login_rejected'):
+            auth.login('alice', 'wrong', f'198.51.100.{index}')
+    assert len(auth.attempts) == 100
+    with pytest.raises(ValueError, match='login_rate_limited'):
+        auth.login('alice', 'synthetic-password', '203.0.113.7')
+
+def test_web_login_rate_limit_response_carries_retry_after(tmp_path, shared, monkeypatch):
+    import seu_reserve.admin as module
+    from fastapi.testclient import TestClient
+    from seu_reserve.accounts import Accounts
+    from seu_reserve.manager import Manager
+    from seu_reserve.web import create_app
+    monkeypatch.setattr(module.hashlib, 'pbkdf2_hmac', lambda *args: b'\x00' * 32)
+    root = tmp_path / 'data'
+    store, config = make_config_store(root, mode='server', admins=shared)
+    accounts = Accounts(root)
+    app = create_app(accounts, store, config=config, manager=Manager(accounts, {}))
+    with TestClient(app, base_url='http://testserver') as client:
+        for _ in range(5):
+            rejected = client.post('/api/login', json={'username': 'alice', 'password': 'wrong'})
+            assert rejected.status_code == 401
+            assert rejected.json() == {'detail': 'login_rejected'}
+        limited = client.post('/api/login', json={'username': 'alice', 'password': 'synthetic-password'})
+        assert limited.status_code == 429
+        assert limited.json() == {'detail': 'login_rate_limited'}
+        assert limited.headers['retry-after'] == '60'
+
+def test_create_app_reuses_an_injected_administrators_instance(tmp_path, shared):
+    from fastapi.testclient import TestClient
+    from seu_reserve.accounts import Accounts
+    from seu_reserve.manager import Manager
+    from seu_reserve.web import create_app
+    root = tmp_path / 'data'
+    store, config = make_config_store(root, mode='server', admins=shared)
+    accounts = Accounts(root)
+    auth = Administrators(shared)
+    app = create_app(accounts, store, config=config, manager=Manager(accounts, {}), administrators=auth)
+    assert app.state.administrators is auth
+    with TestClient(app, base_url='http://testserver') as client:
+        login = client.post('/api/login', json={'username': 'alice', 'password': 'synthetic-password'})
+        assert login.status_code == 200
+        assert auth.session(client.cookies.get(COOKIE_NAME)) is not None
+        assert client.get('/api/accounts').json() == []
+
+def test_concurrent_failed_logins_cannot_exceed_the_source_budget(shared, monkeypatch):
+    import threading
+
+    import seu_reserve.admin as admin_module
+
+    now = [1000.0]
+    auth = Administrators(shared, clock=lambda: now[0])
+    barrier = threading.Barrier(12)
+    results = []
+    calls = [0]
+    real = admin_module.hashlib.pbkdf2_hmac
+
+    def counted(*args, **kwargs):
+        calls[0] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(admin_module.hashlib, 'pbkdf2_hmac', counted)
+    lock = threading.Lock()
+
+    def attempt():
+        barrier.wait()
+        try:
+            auth.login('alice', 'wrong', '10.0.0.9')
+            outcome = 'ok'
+        except ValueError as exc:
+            outcome = str(exc)
+        with lock:
+            results.append(outcome)
+
+    threads = [threading.Thread(target=attempt) for _ in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert calls[0] == 5
+    assert results.count('login_rejected') == 5
+    assert results.count('login_rate_limited') == 7
+    assert auth.pending_total == 0 and auth.pending == {}
+
+def test_manager_refuses_while_a_cli_run_holds_the_checkpoint(tmp_path):
+    accounts = Accounts(tmp_path / 'data')
+    account = accounts.create(account_data())
+    manager = make_manager(accounts)
+    checkpoint = Task(accounts.state_dir(account['id']), account['username'])
+    try:
+        with pytest.raises(ValueError, match='state_in_use'):
+            manager.start(account['id'])
+        with pytest.raises(ValueError, match='state_in_use'):
+            manager.stop(account['id'])
+        with pytest.raises(ValueError, match='state_in_use'):
+            manager.update(account['id'], account_data().model_copy(update={'name': '不应写入'}))
+        with pytest.raises(ValueError, match='state_in_use'):
+            manager.delete(account['id'])
+        saved = accounts.get(account['id'])
+        # update must refuse before it writes the rename or restarts anything.
+        assert saved['name'] == '测试账号 10001'
+        assert saved['revision'] == 0
+        assert saved['desired'] is False and saved['deleting'] is False
+        assert manager.workers == {} and manager.retries == {} and manager.retry_at == {}
+        assert (accounts.state_dir(account['id']) / 'task.json').exists()
+    finally:
+        checkpoint.close()
+    # Once the external run releases the checkpoint, the web supervisor may start again.
+    manager.start(account['id'])
+    assert account['id'] in manager.workers
+    manager.stop(account['id'])
+    assert manager.workers == {}
+    manager.close()
+
+def test_web_api_maps_an_external_checkpoint_lock_to_409_state_in_use(tmp_path):
+    with web_client(tmp_path) as (client, accounts, manager):
+        created = client.post('/api/accounts', json=account_data().model_dump())
+        assert created.status_code == 201
+        identifier = created.json()['id']
+        checkpoint = Task(accounts.state_dir(identifier), '10001')
+        try:
+            payload = account_data().model_dump()
+            payload['name'] = '不应写入'
+            for method, path, body in (
+                    ('PUT', '/api/accounts/' + identifier, payload),
+                    ('POST', f'/api/accounts/{identifier}/start', {}),
+                    ('POST', f'/api/accounts/{identifier}/stop', {})):
+                response = client.request(method, path, json=body)
+                assert response.status_code == 409
+                assert response.json() == {'detail': 'state_in_use'}
+            saved = accounts.get(identifier)
+            assert saved['name'] != '不应写入' and saved['revision'] == 0
+            assert saved['desired'] is False
+            listed = client.get('/api/accounts').json()
+            assert listed[0]['external_running'] is True and listed[0]['running'] is True
+            assert manager.workers == {}
+        finally:
+            checkpoint.close()
+        assert client.post(f'/api/accounts/{identifier}/start', json={}).status_code == 200
+        assert identifier in manager.workers
+        assert client.post(f'/api/accounts/{identifier}/stop', json={}).status_code == 200
+        assert manager.workers == {}
+
+def test_external_lock_exit_does_not_burn_the_restart_budget_or_alert(tmp_path, monkeypatch):
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data(recipient='only@example.com', mail_enabled=True))
+    now = [1000.0]
+    manager = make_manager(accounts, MAIL_SHARED, clock=lambda: now[0])
+    alerts = []
+    monkeypatch.setattr(manager, '_alert_async', alerts.append)
+    manager.start(account['id'])
+    manager.retries[account['id']] = 2
+    worker = manager.workers[account['id']]
+    worker.updates.put(dict(type='finished', result=1, reason='state_in_use'))
+    worker.process.alive = False
+    manager.tick()
+    saved = accounts.get(account['id'])
+    assert saved['desired'] is False and saved['error'] == 'state_in_use'
+    assert manager.retries[account['id']] == 2  # no extra restart attempt consumed
+    assert account['id'] not in manager.retry_at and manager.workers == {}
+    assert alerts == []
+    assert manager.snapshot(account)['restart_count'] == 2
+
+def test_start_failure_on_an_external_checkpoint_lock_clears_intent(tmp_path, monkeypatch):
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    accounts.runtime(account['id'], desired=True)
+    manager = make_manager(accounts)
+    alerts = []
+    monkeypatch.setattr(manager, '_alert_async', alerts.append)
+    checkpoint = Task(accounts.state_dir(account['id']), account['username'])
+    try:
+        with pytest.raises(ValueError, match='state_in_use'):
+            manager.start(account['id'])
+        manager._start_or_retry(account['id'], manual=False)
+        saved = accounts.get(account['id'])
+        assert saved['desired'] is False and saved['error'] == 'state_in_use'
+        assert account['id'] not in manager.retry_at
+        assert manager.retries.get(account['id'], 0) == 0
+        assert alerts == []
+    finally:
+        checkpoint.close()
+
+def test_retry_that_meets_an_external_checkpoint_lock_stops_retrying(tmp_path, monkeypatch):
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data(recipient='only@example.com', mail_enabled=True))
+    now = [500.0]
+    manager = make_manager(accounts, MAIL_SHARED, clock=lambda: now[0])
+    alerts = []
+    monkeypatch.setattr(manager, '_alert_async', alerts.append)
+    manager.start(account['id'])
+    manager.workers[account['id']].process.alive = False
+    manager.tick()
+    assert manager.retries[account['id']] == 1
+    assert manager.retry_at[account['id']] == 505.0
+    checkpoint = Task(accounts.state_dir(account['id']), account['username'])
+    try:
+        now[0] += 5
+        manager.tick()
+        saved = accounts.get(account['id'])
+        assert saved['desired'] is False and saved['error'] == 'state_in_use'
+        assert manager.retries[account['id']] == 1  # the lock is not another crash
+        assert manager.retry_at == {} and manager.workers == {}
+        assert alerts == []
+    finally:
+        checkpoint.close()
+
+def _real_locking_worker(account, root, shared, commands, updates, stopped):
+    """Own worker stand-in that really holds the account checkpoint lock, like the Web worker."""
+    from pathlib import Path
+    from seu_reserve.accounts import Accounts
+    from seu_reserve.state import Task
+    accounts = Accounts(Path(root))
+    checkpoint = Task(accounts.state_dir(account['id']), account['username'])
+    updates.put({'type': 'started'})
+    while not stopped.wait(0.05):
+        pass
+    checkpoint.close()
+    updates.put({'type': 'finished', 'result': 0, 'reason': 'stopped'})
+
+def test_saving_a_running_web_account_restarts_it_instead_of_refusing(tmp_path):
+    import time
+    from seu_reserve.manager import Manager
+    from seu_reserve.state import task_running
+
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    manager = Manager(accounts, {}, target=_real_locking_worker)
+    manager.start(account['id'])
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not task_running(accounts.state_dir(account['id'])):
+            time.sleep(0.05)
+        # The manager's own live worker owns the checkpoint lock; saving must still work.
+        assert task_running(accounts.state_dir(account['id']))
+        saved = manager.update(account['id'], account_data().model_copy(update={'name': '运行中改名'}))
+        assert saved['name'] == '运行中改名'
+        assert accounts.get(account['id'])['revision'] == 1
+        assert account['id'] in manager.workers
+    finally:
+        manager.close()
+
+def test_configuration_write_happens_under_the_checkpoint_lock(tmp_path, monkeypatch):
+    from seu_reserve.state import hold_checkpoint, task_running
+
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    manager = Manager(accounts, {}, target=_real_locking_worker)
+    manager.start(account['id'])
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not task_running(accounts.state_dir(account['id'])):
+            time.sleep(0.05)
+        recorded = {}
+        original_update = accounts.update
+
+        def checking_update(identifier, data):
+            recorded['locked'] = task_running(accounts.state_dir(identifier))
+            return original_update(identifier, data)
+
+        monkeypatch.setattr(accounts, 'update', checking_update)
+        saved = manager.update(account['id'], account_data().model_copy(update={'name': '持锁写入'}))
+        assert saved['name'] == '持锁写入'
+        assert recorded['locked'] is True
+    finally:
+        manager.close()
+
+def _external_lock_worker(account, root, hold, result):
+    """Separate process that tries to own the checkpoint like a CLI `--account` run."""
+    from pathlib import Path
+    from seu_reserve.accounts import Accounts
+    from seu_reserve.state import Task
+    accounts = Accounts(Path(root))
+    try:
+        checkpoint = Task(accounts.state_dir(account['id']), account['username'])
+    except ValueError as exc:
+        result.put(str(exc))
+        return
+    result.put('locked')
+    hold.wait(20)
+    checkpoint.close()
+
+def test_external_lock_taken_between_check_and_write_blocks_the_write(tmp_path, monkeypatch):
+    import multiprocessing
+
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    manager = Manager(accounts, {}, target=_real_locking_worker)
+    manager.start(account['id'])
+    context = multiprocessing.get_context('spawn')
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not task_running(accounts.state_dir(account['id'])):
+            time.sleep(0.05)
+        original_update = accounts.update
+        recorded = {}
+
+        def update_racing_with_a_cli(identifier, data):
+            # The CLI starts exactly after the manager's check and before the write. Holding the
+            # checkpoint lock across the write is what must keep it out until the save is done.
+            hold, result = context.Event(), context.Queue()
+            process = context.Process(
+                target=_external_lock_worker, args=(account, str(tmp_path), hold, result))
+            process.start()
+            recorded['outcome'] = result.get(timeout=20)
+            try:
+                return original_update(identifier, data)
+            finally:
+                hold.set()
+                process.join(20)
+
+        monkeypatch.setattr(accounts, 'update', update_racing_with_a_cli)
+        saved = manager.update(account['id'], account_data().model_copy(update={'name': '持锁写入'}))
+        assert recorded['outcome'] == 'state_in_use'
+        assert saved['name'] == '持锁写入' and saved['revision'] == 1
+    finally:
+        manager.close()
+
+def test_saving_when_the_cli_takes_the_checkpoint_drops_the_start_intent(tmp_path, monkeypatch):
+    import seu_reserve.manager as module
+
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    manager = Manager(accounts, {}, target=_real_locking_worker)
+    manager.start(account['id'])
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and not task_running(accounts.state_dir(account['id'])):
+            time.sleep(0.05)
+
+        def cli_wins(_directory):
+            raise ValueError('state_in_use')
+
+        # The CLI takes the checkpoint after the worker stopped but before the configuration write.
+        monkeypatch.setattr(module, 'hold_checkpoint', cli_wins)
+        with pytest.raises(ValueError, match='state_in_use'):
+            manager.update(account['id'], account_data().model_copy(update={'name': '不应保存'}))
+        saved = accounts.get(account['id'])
+        assert saved['name'] == '测试账号 10001' and saved['revision'] == 0
+        # No worker and no retry would leave desired=True stuck; the intent must be dropped.
+        assert saved['desired'] is False and saved['error'] == 'state_in_use'
+        assert manager.workers == {} and manager.retry_at == {}
+        assert manager.retries.get(account['id'], 0) == 0
+    finally:
+        manager.close()
+
+def test_snapshot_reports_an_unsafe_account_directory_as_invalid(tmp_path):
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    manager = make_manager(accounts)
+    target = tmp_path / 'elsewhere'
+    target.mkdir()
+    link = accounts.state_dir(account['id'])
+    if os.name == 'nt':
+        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            pytest.skip('creating a junction requires local command availability')
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    # One broken account directory must not turn the whole account list into an error.
+    snapshot = manager.snapshot(account)
+    assert snapshot['status'] == 'invalid'
+    assert snapshot['running'] is False
+
+def test_delete_drops_the_account_bookkeeping(tmp_path):
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    manager = make_manager(accounts)
+    manager.retries[account['id']] = 2
+    manager.retry_at[account['id']] = 999.0
+    manager.delete(account['id'])
+    assert account['id'] not in manager.operations
+    assert account['id'] not in manager.retries
+    assert account['id'] not in manager.retry_at
+
+def test_slow_alert_mail_does_not_block_stop(tmp_path, monkeypatch):
+    import seu_reserve.manager as module
+
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data(recipient='only@example.com', mail_enabled=True))
+    sent = []
+
+    def slow_deliver(self, event, details=''):
+        time.sleep(2)
+        sent.append(event)
+
+    monkeypatch.setattr(module.Mailer, '__call__', slow_deliver)
+    manager = make_manager(accounts, MAIL_SHARED)
+    manager.start(account['id'])
+    thread = threading.Thread(target=manager._alert, args=(account,))
+    thread.start()
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                if 'task_failed' in (accounts.checkpoint(account['id']).get('alerts') or {}):
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.02)
+        started = time.time()
+        manager.stop(account['id'])
+        assert time.time() - started < 1.0
+    finally:
+        thread.join(10)
+        manager.close()
+    assert sent == ['task_failed']
+    assert accounts.checkpoint(account['id'])['health']['last_mail_status'] == 'accepted'
+
+
+def test_worker_main_rotates_oversized_runner_log_into_single_prev_backup(tmp_path, monkeypatch):
+    import seu_reserve.manager as module
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    log = accounts.state_dir(account['id']) / 'runner.log'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    prev = accounts.state_dir(account['id']) / 'runner.log.prev'
+    old_content = 'old runner line\n'
+    log.write_text(old_content, encoding='utf-8')
+    prev.write_text('stale prev\n', encoding='utf-8')
+
+    monkeypatch.setattr(module, 'RUNNER_LOG_MAX_BYTES', 5)
+    monkeypatch.setattr(module.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr('seu_reserve.app.load_recognizer', lambda: lambda _: '1234')
+    monkeypatch.setattr(module, 'run', lambda settings, **kwargs: (print('new runner line'), 0)[1])
+
+    updates = queue.Queue()
+    module.worker_main(account, str(tmp_path), {}, queue.Queue(), updates, threading.Event())
+    assert prev.read_text(encoding='utf-8') == old_content
+    assert 'new runner line' in log.read_text(encoding='utf-8')
+    assert updates.get_nowait()['result'] == 0
+
+
+def test_web_starts_without_system_timezone_data(tmp_path):
+    env = {**os.environ, 'PYTHONTZPATH': ''}
+    result = subprocess.run([sys.executable, '-m', 'seu_reserve.web', '--help'], cwd=tmp_path,
+                            env=env, input='', capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert '--hash-password' in result.stdout
+    assert '--open' in result.stdout
+    assert '--version' in result.stdout
+    for removed in ('--config', '--data-dir', '--server', '--host', '--port'):
+        assert removed not in result.stdout
+
+
+def test_cli_version_and_rejected_legacy_flags(tmp_path):
+    ver = subprocess.run([sys.executable, '-m', 'seu_reserve.web', '--version'], cwd=tmp_path,
+                         capture_output=True, text=True, timeout=10)
+    assert ver.returncode == 0
+    assert ver.stdout.strip().startswith('seu-reserve ')
+    for flag in ('--config', '--data-dir', '--server', '--host', '--port'):
+        rejected = subprocess.run([sys.executable, '-m', 'seu_reserve.web', flag], cwd=tmp_path,
+                                  capture_output=True, text=True, timeout=10)
+        assert rejected.returncode == 2
+
+
+def test_local_mode_launch_token_dns_rebinding_and_ui_controls(tmp_path):
+    with web_client(tmp_path, authenticated=False, mode='local') as (client, _, _):
+        assert client.get('/api/meta').status_code == 401
+        assert client.get('/api/meta').json() == {'detail': 'local_token_required'}
+        assert client.post('/api/login', json={'username': 'a', 'password': 'b'}).status_code == 401
+        assert client.post('/api/logout', json={}).status_code == 401
+
+        bad_host = client.get('/', headers={'Host': 'evil.example:8080'})
+        assert bad_host.status_code == 403 and bad_host.json() == {'detail': 'host_rejected'}
+
+        bad_token = client.get('/?token=wrong-token')
+        assert bad_token.status_code == 403 and bad_token.json() == {'detail': 'local_token_required'}
+
+        token = client.app.state.local_auth.launch_token
+        redirect = client.get('/?token=' + token, follow_redirects=False)
+        assert redirect.status_code == 303 and redirect.headers['location'] == '/'
+        assert redirect.headers['referrer-policy'] == 'no-referrer'
+        assert 'HttpOnly' in redirect.headers['set-cookie']
+        assert 'SameSite=strict' in redirect.headers['set-cookie']
+
+        session = client.get('/api/session')
+        assert session.status_code == 200
+        assert session.json()['mode'] == 'local'
+        assert session.json()['username'] == 'local'
+
+        # CSRF protection remains active in local mode, and login/logout routes return 404 once authenticated.
+        assert client.post('/api/accounts', json=account_data().model_dump()).status_code == 403
+        client.headers['X-CSRF-Token'] = session.json()['csrf']
+        assert client.post('/api/login', json={'username': 'a', 'password': 'b'}).status_code == 404
+        assert client.post('/api/logout', json={}).status_code == 404
+        created = client.post('/api/accounts', json=account_data().model_dump())
+        assert created.status_code == 201
+
+        html = client.get('/').text
+        assert 'id="settings-button" class="secondary settings-trigger"' in html
+        assert 'id="settings-dialog"' in html
+        assert 'id="settings-advanced"' in html
+        assert 'command="close" commandfor="settings-dialog"' in html
+        assert 'id="local-auth-hint"' in html
+        assert 'role="dialog"' not in html and 'aria-modal' not in html
+
+
+def test_settings_api_updates_config_json_and_hot_restarts_workers(tmp_path):
+    with web_client(tmp_path, shared=MAIL_SHARED, mode='local') as (client, accounts, manager):
+        account = accounts.create(account_data())
+        manager.start(account['id'])
+        first_worker = manager.workers[account['id']]
+
+        current = client.get('/api/settings')
+        assert current.status_code == 200
+        view = current.json()
+        assert view['mode'] == 'local'
+        assert view['data_source'] == 'portable'
+        assert view['smtp']['has_password'] is True
+        assert 'password' not in view['smtp']
+        assert 'synthetic-mail-secret' not in current.text
+        assert 'admins' not in view
+
+        # Keep existing password when left empty; change gateway IP triggers safe worker restart.
+        update = client.put('/api/settings', json={
+            'port': view['port'],
+            'vpn_ip': '192.0.2.55',
+            'smtp': {
+                'host': 'smtp.example.com',
+                'port': 465,
+                'username': 'sender@example.com',
+                'password': '',
+                'clear_password': False,
+                'mail_from': 'sender@example.com',
+            },
+            'revision': view['revision'],
+        })
+        assert update.status_code == 200
+        saved = update.json()
+        assert saved['vpn_ip'] == '192.0.2.55'
+        assert saved['smtp']['has_password'] is True
+        assert saved['restart_required'] is False
+        assert saved['restarted_accounts'] == [account['id']]
+        assert manager.shared['SEU_VPN_IP'] == '192.0.2.55'
+        assert manager.shared['SMTP_PASSWORD'] == 'synthetic-mail-secret'
+        assert manager.workers[account['id']] is not first_worker
+
+        # Stale revision returns 409 conflict without overwriting disk.
+        stale = client.put('/api/settings', json={
+            'port': view['port'],
+            'vpn_ip': '192.0.2.99',
+            'smtp': {
+                'host': '', 'port': 465, 'username': '', 'password': '',
+                'clear_password': False, 'mail_from': '',
+            },
+            'revision': view['revision'],
+        })
+        assert stale.status_code == 409 and stale.json() == {'detail': 'configuration_conflict'}
+
+        # Clear password and change port reports restart_required=True.
+        cleared = client.put('/api/settings', json={
+            'port': 18081,
+            'vpn_ip': '',
+            'smtp': {
+                'host': '', 'port': 465, 'username': '', 'password': '',
+                'clear_password': True, 'mail_from': '',
+            },
+            'revision': saved['revision'],
+        })
+        assert cleared.status_code == 200
+        cleared_body = cleared.json()
+        assert cleared_body['smtp']['has_password'] is False
+        assert cleared_body['restart_required'] is True
+        assert cleared_body['port'] == 18081
+
+        # Invalid SMTP configuration is rejected before writing.
+        bad_smtp = client.put('/api/settings', json={
+            'port': 18081,
+            'vpn_ip': '',
+            'smtp': {
+                'host': 'smtp.example.com', 'port': 465, 'username': 'only-user@example.com',
+                'password': '', 'clear_password': False, 'mail_from': 'only-user@example.com',
+            },
+            'revision': cleared_body['revision'],
+        })
+        assert bad_smtp.status_code == 409 and bad_smtp.json() == {'detail': 'mail_configuration_invalid'}
+
+
+def test_bind_socket_falls_back_in_local_mode_only():
+    from seu_reserve.web import _bind_socket
+    blocker = socket.socket()
+    blocker.bind(('127.0.0.1', 0))
+    busy_port = blocker.getsockname()[1]
+    try:
+        sock, actual = _bind_socket('127.0.0.1', busy_port, auto_fallback=True)
+        try:
+            assert actual != busy_port and actual > 0
+        finally:
+            sock.close()
+        with pytest.raises(OSError):
+            _bind_socket('127.0.0.1', busy_port, auto_fallback=False)
+    finally:
+        blocker.close()

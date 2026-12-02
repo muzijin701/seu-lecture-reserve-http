@@ -1,6 +1,7 @@
 """Versioned wakeups, one CAPTCHA worker, and private append-only logs."""
 
 import os
+import stat
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -341,6 +342,26 @@ class CaptchaSupply:
         self._thread.join()
 
 
+def rotate_log(path: Path, limit: int) -> None:
+    """Replace a single ``.prev`` backup at startup when an append-only log exceeds ``limit``."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return
+    if stat.S_ISLNK(info.st_mode) or info.st_size <= limit:
+        return
+    prev = path.with_name(path.name + '.prev')
+    try:
+        if stat.S_ISLNK(prev.lstat().st_mode):
+            return
+    except OSError:
+        pass
+    try:
+        os.replace(path, prev)
+    except OSError:
+        pass
+
+
 class LocalLogs:
     """Keep safely opened descriptors; flush each line and serialize writes and shutdown."""
 
@@ -351,7 +372,7 @@ class LocalLogs:
         self._closed = False
 
     def append(self, name: str, line: str) -> None:
-        if name not in ('events.log', 'diagnostics.jsonl'):
+        if name != 'diagnostics.jsonl':
             raise ValueError('invalid_log_name')
         with self._lock:
             if self._closed:

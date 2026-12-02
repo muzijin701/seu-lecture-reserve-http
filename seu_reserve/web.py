@@ -1,30 +1,39 @@
-"""Authenticated HTTP console for a trusted network; school credentials never leave it."""
+"""Local-first and server-authenticated HTTP console; school credentials stay local."""
 
 import argparse
+import errno
 import hmac
-import os
+import multiprocessing
+import socket
 import sqlite3
+import sys
+import threading
+import time
+import webbrowser
 from contextlib import asynccontextmanager
-from pathlib import Path
 from getpass import getpass
-from typing import Any, Mapping
+from importlib.metadata import PackageNotFoundError, version as package_version
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from .accounts import AccountInput, Accounts, public_account
-from .admin import Administrators, COOKIE_NAME, SESSION_SECONDS, hash_password
+from .admin import Administrators, COOKIE_NAME, LocalSessionAuth, SESSION_SECONDS, hash_password
 from .app import DEFAULT_CATEGORIES
-from .cli import configuration_from, data_root_from
+from .config import (AppConfig, ConfigStore, SettingsInput, is_loopback_host, resolve_data_dir)
 from .manager import Manager
 
 ASSETS = Path(__file__).parent / 'web_assets'
 CAMPUSES = ['九龙湖校区', '四牌楼校区', '丁家桥校区', '无锡校区', '苏州校区']
 MAX_BODY_BYTES = 65536
+SOURCE_LABELS = {'portable': '便携目录', 'home': '用户目录'}
 
 # Normal responses, including middleware early exits, carry the same browser hardening. Plain HTTP
 # has no TLS to rely on for these, so they are always set; HSTS is deliberately absent. A 500 from
@@ -50,7 +59,8 @@ SAFE_ERRORS = {
     'mail_configuration_invalid', 'mail_disabled', 'challenge_expired', 'invalid_answer',
     'password_required', 'stop_timeout', 'service_stopping', 'state_in_use',
     'configuration_conflict', 'admin_configuration_invalid', 'invalid_admin_password',
-    'login_rejected', 'login_rate_limited',
+    'login_rejected', 'login_rate_limited', 'local_mode_requires_loopback', 'invalid_vpn_ip',
+    'local_token_required', 'configuration_or_state_invalid', 'unsafe_state_directory',
 }
 
 MAIL_FAILURE_REASONS = {
@@ -74,6 +84,17 @@ class LoginInput(BaseModel):
 
 def rejected(detail: str, status_code: int) -> JSONResponse:
     return JSONResponse({'detail': detail}, status_code=status_code, headers=SECURITY_HEADERS)
+
+
+def _host_allowed_local(raw_host: str) -> bool:
+    if not raw_host or any(c in raw_host for c in ('/', '\\', '@', ' ', '\t', '\r', '\n')):
+        return False
+    try:
+        parsed = urlsplit('//' + raw_host)
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or '').lower()
+    return hostname in ('127.0.0.1', 'localhost', '::1')
 
 
 class _BodyLimitMiddleware:
@@ -119,15 +140,27 @@ class _BodyLimitMiddleware:
         await self.app(scope, replay, send)
 
 
-def create_app(accounts: Accounts, shared: Mapping[str, str], *, manager: Manager | None = None,
-               administrators: Administrators | None = None) -> FastAPI:
-    # main() validates and reuses the same instance so plaintext passwords are hashed once.
-    administrators = administrators or Administrators(shared)
-    supervisor = manager or Manager(accounts, shared)
+def create_app(accounts: Accounts, config_store: ConfigStore, *,
+               config: AppConfig | None = None,
+               manager: Manager | None = None,
+               administrators: Administrators | None = None,
+               local_auth: LocalSessionAuth | None = None,
+               active_port: int | None = None) -> FastAPI:
+    initial_config = config if config is not None else config_store.load_or_create()[0]
+    if initial_config.mode == 'local':
+        if not is_loopback_host(initial_config.host):
+            raise ValueError('local_mode_requires_loopback')
+        local_auth = local_auth or LocalSessionAuth()
+    else:
+        administrators = administrators or Administrators(initial_config.admins)
+    supervisor = manager or Manager(accounts, initial_config.shared_environ())
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        administrators.clear()
+        if administrators is not None:
+            administrators.clear()
+        if local_auth is not None:
+            local_auth.clear()
         try:
             await run_in_threadpool(supervisor.open)
         except BaseException as exc:
@@ -138,13 +171,18 @@ def create_app(accounts: Accounts, shared: Mapping[str, str], *, manager: Manage
         try:
             yield
         finally:
-            administrators.clear()
+            if administrators is not None:
+                administrators.clear()
+            if local_auth is not None:
+                local_auth.clear()
             await run_in_threadpool(supervisor.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.manager = supervisor
     app.state.startup_error = ''
     app.state.administrators = administrators
+    app.state.local_auth = local_auth
+    app.state.config_store = config_store
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError):
@@ -155,13 +193,35 @@ def create_app(accounts: Accounts, shared: Mapping[str, str], *, manager: Manage
     async def business_error(request: Request, exc: ValueError):
         reason = str(exc)
         safe = SAFE_ERRORS | {'mail_' + item for item in MAIL_FAILURE_REASONS}
-        status = {'account_not_found': 404, 'login_rejected': 401, 'login_rate_limited': 429}.get(reason, 409)
+        status = {
+            'account_not_found': 404,
+            'login_rejected': 401,
+            'login_rate_limited': 429,
+            'local_token_required': 401,
+        }.get(reason, 409)
         headers = {'Retry-After': '60'} if reason == 'login_rate_limited' else None
         return JSONResponse({'detail': reason if reason in safe else 'configuration_or_state_invalid'},
                             status_code=status, headers=headers)
 
     @app.middleware('http')
     async def protect(request: Request, call_next):
+        if initial_config.mode == 'local':
+            if not _host_allowed_local(request.headers.get('host', '')):
+                return rejected('host_rejected', 403)
+            if (request.method == 'GET' and request.url.path == '/'
+                    and 'token' in request.query_params):
+                assert local_auth is not None
+                exchanged = local_auth.exchange(request.query_params['token'])
+                if exchanged is None:
+                    return rejected('local_token_required', 403)
+                cookie_token, _ = exchanged
+                redirect = RedirectResponse('/', status_code=303)
+                redirect.headers.update(SECURITY_HEADERS)
+                redirect.headers['Referrer-Policy'] = 'no-referrer'
+                redirect.set_cookie(COOKIE_NAME, cookie_token, max_age=SESSION_SECONDS,
+                                    httponly=True, samesite='strict', path='/')
+                return redirect
+
         api = request.url.path.startswith('/api/')
         mutating = request.method not in ('GET', 'HEAD')
         if mutating and api:
@@ -176,11 +236,20 @@ def create_app(accounts: Accounts, shared: Mapping[str, str], *, manager: Manage
                 return rejected('content_length_required', 411)
             if not length.isdigit() or int(length) > MAX_BODY_BYTES:
                 return rejected('request_too_large', 413)
-        if api and request.url.path != '/api/login':
-            session = administrators.session(request.cookies.get(COOKIE_NAME, ''))
-            if session is None:
-                return rejected('authentication_required', 401)
-            if mutating and not hmac.compare_digest(request.headers.get('x-csrf-token', '').encode(), session['csrf'].encode()):
+        if api and (initial_config.mode == 'local' or request.url.path != '/api/login'):
+            cookie = request.cookies.get(COOKIE_NAME, '')
+            if initial_config.mode == 'local':
+                assert local_auth is not None
+                session = local_auth.session(cookie)
+                if session is None:
+                    return rejected('local_token_required', 401)
+            else:
+                assert administrators is not None
+                session = administrators.session(cookie)
+                if session is None:
+                    return rejected('authentication_required', 401)
+            if mutating and not hmac.compare_digest(
+                    request.headers.get('x-csrf-token', '').encode(), session['csrf'].encode()):
                 return rejected('csrf_rejected', 403)
             request.state.admin = session
         response = await call_next(request)
@@ -189,27 +258,52 @@ def create_app(accounts: Accounts, shared: Mapping[str, str], *, manager: Manage
 
     @app.post('/api/login')
     def login(request: Request, data: LoginInput):
+        if initial_config.mode == 'local' or administrators is None:
+            return rejected('not_found', 404)
         token, session = administrators.login(data.username, data.password,
                                               request.client.host if request.client else 'unknown')
         administrators.logout(request.cookies.get(COOKIE_NAME, ''))
-        response = JSONResponse({'username': session['username'], 'csrf': session['csrf']})
-        response.set_cookie(COOKIE_NAME, token, max_age=SESSION_SECONDS, httponly=True, samesite='strict')
+        response = JSONResponse({'username': session['username'], 'csrf': session['csrf'],
+                                 'mode': initial_config.mode})
+        response.set_cookie(COOKIE_NAME, token, max_age=SESSION_SECONDS, httponly=True,
+                            samesite='strict', path='/')
         return response
 
     @app.get('/api/session')
     def session(request: Request):
-        return {key: request.state.admin[key] for key in ('username', 'csrf')}
+        return {
+            'username': request.state.admin['username'],
+            'csrf': request.state.admin['csrf'],
+            'mode': initial_config.mode,
+        }
 
     @app.post('/api/logout')
     def logout(request: Request):
+        if initial_config.mode == 'local' or administrators is None:
+            return rejected('not_found', 404)
         administrators.logout(request.cookies.get(COOKIE_NAME, ''))
         response = JSONResponse({'ok': True})
-        response.delete_cookie(COOKIE_NAME)
+        response.delete_cookie(COOKIE_NAME, path='/')
         return response
 
     @app.get('/api/meta')
     def meta():
         return {'categories': list(DEFAULT_CATEGORIES), 'campuses': list(CAMPUSES)}
+
+    @app.get('/api/settings')
+    def get_settings():
+        current_cfg, revision = config_store.load()
+        return config_store.public_view(current_cfg, revision, active_port=active_port)
+
+    @app.put('/api/settings')
+    async def update_settings(data: SettingsInput):
+        updated_cfg, revision, shared_changed, port_changed = config_store.update_from_web(data)
+        restarted = (await run_in_threadpool(supervisor.update_shared, updated_cfg.shared_environ())
+                     if shared_changed else [])
+        view = config_store.public_view(updated_cfg, revision, active_port=active_port)
+        view['restart_required'] = port_changed
+        view['restarted_accounts'] = restarted
+        return view
 
     @app.get('/api/accounts')
     def account_list():
@@ -266,9 +360,49 @@ def create_app(accounts: Accounts, shared: Mapping[str, str], *, manager: Manage
     return app
 
 
+def _package_version() -> str:
+    try:
+        return package_version('seu-lecture-reserve-http')
+    except PackageNotFoundError:
+        return '0.1.0'
+
+
+def _bind_socket(host: str, port: int, *, auto_fallback: bool) -> tuple[socket.socket, int]:
+    info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    family, socktype, proto, _, _ = info[0]
+    candidates = [port]
+    if auto_fallback:
+        candidates.extend(range(port + 1, min(65535, port + 20) + 1))
+        candidates.append(0)
+    last_error: OSError | None = None
+    for candidate in candidates:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if family == socket.AF_INET6:
+                try:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                except OSError:
+                    pass
+            if sys.platform != 'win32':
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, candidate))
+            actual = int(sock.getsockname()[1])
+            return sock, actual
+        except OSError as exc:
+            sock.close()
+            last_error = exc
+            if auto_fallback and exc.errno in (errno.EADDRINUSE, 10048, 98):
+                continue
+            raise
+    assert last_error is not None
+    raise last_error
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='SEU multi-account HTTP administration console')
-    parser.add_argument('--config', type=Path, help='dotenv file (default: .env)')
+    multiprocessing.freeze_support()
+    parser = argparse.ArgumentParser(prog='seu-reserve', description='SEU lecture reservation console')
+    parser.add_argument('--version', action='version', version=f'%(prog)s {_package_version()}')
+    parser.add_argument('--open', action='store_true', help='open the launch link in the default browser (local mode)')
     parser.add_argument('--hash-password', action='store_true', help='generate an administrator password hash locally')
     args = parser.parse_args(argv)
     try:
@@ -278,29 +412,62 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError('invalid_admin_password')
             print(hash_password(password))
             return 0
-        _, shared = configuration_from(args.config, os.environ)
-        source = args.config or Path('.env')
-        root = data_root_from(source, shared)
+        location = resolve_data_dir()
+        store = ConfigStore(location)
+        config, _ = store.load_or_create()
+        administrators = Administrators(config.admins) if config.mode == 'server' else None
+        local_auth = LocalSessionAuth() if config.mode == 'local' else None
+        accounts = Accounts(location.root)
+        sock, actual_port = _bind_socket(config.host, config.port, auto_fallback=(config.mode == 'local'))
+        stop_opener = threading.Event()
         try:
-            port = int(shared.get('SEU_WEB_PORT') or '8080')
-        except ValueError:
-            raise ValueError('invalid_port') from None
-        if not 1 <= port <= 65535:
-            raise ValueError('invalid_port')
-        host = (shared.get('SEU_WEB_HOST') or '').strip() or '0.0.0.0'
-        administrators = Administrators(shared)
-        app = create_app(Accounts(root), shared, administrators=administrators)
-        if host in ('0.0.0.0', '::'):
-            print(f'管理台监听 {host}:{port}；本机浏览器请打开 http://127.0.0.1:{port}'
-                  '（0.0.0.0 只是监听所有网卡的绑定地址，不能直接作为网址访问）', flush=True)
-        else:
-            print(f'管理台监听 {host}:{port}；浏览器请打开 http://{host}:{port}', flush=True)
-        import uvicorn
-        try:
-            uvicorn.run(app, host=host, port=port, workers=1, proxy_headers=False,
-                        access_log=False, server_header=False, timeout_graceful_shutdown=15)
-        except SystemExit:
-            raise ValueError(str(getattr(app.state, 'startup_error', '') or 'startup_failed')) from None
+            app = create_app(accounts, store, config=config, administrators=administrators,
+                             local_auth=local_auth, active_port=actual_port)
+            print(f'数据目录（{SOURCE_LABELS[location.source]}）：{location.root}', flush=True)
+            print(f'配置文件：{store.path}', flush=True)
+            launch_url = ''
+            if config.mode == 'local':
+                assert local_auth is not None
+                url_host = ('localhost' if config.host.lower() == 'localhost'
+                            else ('[::1]' if ':' in config.host else '127.0.0.1'))
+                launch_url = f'http://{url_host}:{actual_port}/?token={local_auth.launch_token}'
+                if actual_port != config.port:
+                    print(f'默认端口 {config.port} 已被占用，已自动改用端口 {actual_port}', flush=True)
+                print(f'本机模式已启动，点击或打开链接进入控制台：\n  {launch_url}', flush=True)
+            elif config.host in ('0.0.0.0', '::'):
+                print(f'服务器模式监听 {config.host}:{actual_port}；本机浏览器请打开 http://127.0.0.1:{actual_port}'
+                      '（0.0.0.0 只是监听所有网卡的绑定地址，不能直接作为网址访问）', flush=True)
+            else:
+                print(f'服务器模式监听 {config.host}:{actual_port}；浏览器请打开 http://{config.host}:{actual_port}',
+                      flush=True)
+            import uvicorn
+            server = uvicorn.Server(uvicorn.Config(
+                app, host=config.host, port=actual_port, proxy_headers=False,
+                access_log=False, server_header=False, timeout_graceful_shutdown=15))
+            if args.open and config.mode == 'local' and launch_url:
+                connect_host = '::1' if ':' in config.host else '127.0.0.1'
+
+                def open_when_ready() -> None:
+                    deadline = time.monotonic() + 10.0
+                    while not stop_opener.is_set() and time.monotonic() < deadline:
+                        if server.started:
+                            try:
+                                with socket.create_connection((connect_host, actual_port), timeout=0.5):
+                                    pass
+                            except OSError:
+                                pass
+                            webbrowser.open(launch_url)
+                            return
+                        stop_opener.wait(0.05)
+
+                threading.Thread(target=open_when_ready, name='browser-opener', daemon=True).start()
+            try:
+                server.run(sockets=[sock])
+            except SystemExit:
+                raise ValueError(str(getattr(app.state, 'startup_error', '') or 'startup_failed')) from None
+        finally:
+            stop_opener.set()
+            sock.close()
         return 0
     except (ValueError, OSError, sqlite3.Error) as exc:
         reason = str(exc) if isinstance(exc, ValueError) and str(exc) in SAFE_ERRORS else 'configuration_or_state_invalid'
@@ -311,4 +478,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == '__main__':
+    multiprocessing.freeze_support()
     raise SystemExit(main())

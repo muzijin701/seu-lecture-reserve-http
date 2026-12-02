@@ -8,15 +8,13 @@ dependencies = [
     "cryptography>=43",
     "ddddocr>=1.5,<2",
     "pillow>=10,<13",
-    "python-dotenv>=1,<2",
     "tzdata",
     "fastapi>=0.115,<1",
     "uvicorn>=0.30,<1",
 ]
 
 [project.scripts]
-seu-reserve = "seu_reserve.cli:main"
-seu-reserve-web = "seu_reserve.web:main"
+seu-reserve = "seu_reserve.web:main"
 
 [dependency-groups]
 dev = [

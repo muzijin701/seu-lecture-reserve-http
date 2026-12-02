@@ -11,7 +11,6 @@ import signal
 import sqlite3
 import threading
 import time
-from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,12 +20,14 @@ from .accounts import MAIL_KEYS, AccountInput, Accounts, account_environ, accoun
 from .app import run
 from .client import BUSINESS_RESPONSE_ENDPOINTS
 from .mail import Mailer, mail_failure_reason
+from .runtime import rotate_log
 from .state import (Task, current_error_active, hold_checkpoint, lock_file, open_nofollow,
                     read_json, task_running)
 
+RUNNER_LOG_MAX_BYTES = 1 * 1024 * 1024
 FATAL_ERRORS = {'authentication_rejected', 'credentials_missing', 'configuration_or_state_invalid',
                 'state_invalid', 'account_already_running', 'mail_configuration_invalid', 'ocr_unavailable',
-                'unexpected_origin'}
+                'unexpected_origin', 'violation_restricted'}
 
 
 def worker_main(account: dict[str, Any], root: str, shared: dict[str, str],
@@ -56,6 +57,7 @@ def worker_main(account: dict[str, Any], root: str, shared: dict[str, str],
 
     result, reason = 1, 'unexpected_failure'
     try:
+        rotate_log(directory / 'runner.log', RUNNER_LOG_MAX_BYTES)
         fd = open_nofollow(directory / 'runner.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND)
         with os.fdopen(fd, 'a') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             environ = account_environ(account, shared)
@@ -70,7 +72,7 @@ def worker_main(account: dict[str, Any], root: str, shared: dict[str, str],
                 raise ValueError('configuration_or_state_invalid') from None
             if stopped.is_set():
                 raise KeyboardInterrupt
-            from .cli import load_recognizer
+            from .app import load_recognizer
             try:
                 recognize = load_recognizer()
             except Exception:
@@ -175,7 +177,7 @@ class Manager:
             account = self.accounts.get(identifier)
             if not manual and not account['desired']:
                 return
-            # A CLI `--account` run owns the same checkpoint and lock; never start a second writer.
+            # Another process may own the same checkpoint and lock; never start a second writer.
             if task_running(self.accounts.state_dir(identifier)):
                 raise ValueError('state_in_use')
             self.accounts.runtime(identifier, desired=True)
@@ -215,10 +217,10 @@ class Manager:
             with self.lock:
                 worker = self.workers.get(identifier)
                 if worker is None:
-                    # Another process (CLI `--account`) may own the checkpoint; a 200 here would
-                    # falsely promise a stop, so refuse instead of pretending success. Holding
-                    # the checkpoint lock across the check and the intent write closes the window
-                    # where a CLI could take it between those two steps.
+                    # Another process may own the checkpoint; a 200 here would falsely promise a
+                    # stop, so refuse instead of pretending success. Holding the checkpoint lock
+                    # across the check and the intent write closes the window where another
+                    # process could take it between those two steps.
                     self.accounts.get(identifier)
                     with hold_checkpoint(self.accounts.state_dir(identifier)):
                         self.retry_at.pop(identifier, None)
@@ -260,9 +262,9 @@ class Manager:
                     raise ValueError('account_deleting')
                 if data.revision != current['revision']:
                     raise ValueError('configuration_conflict')
-                # Refuse before any write only when another process (CLI `--account`) owns the
-                # checkpoint. Our own live worker holds the same lock, and stopping it below is
-                # the normal safe-restart path, so it must never be mistaken for an external run.
+                # Refuse before any write only when another process owns the checkpoint. Our own
+                # live worker holds the same lock, and stopping it below is the normal
+                # safe-restart path, so it must never be mistaken for an external run.
                 worker = self.workers.get(identifier)
                 own_running = worker is not None and worker.process.is_alive()
                 if not own_running and task_running(self.accounts.state_dir(identifier)):
@@ -274,15 +276,15 @@ class Manager:
                 active = current['desired']
             self.stop(identifier, preserve=True)
             # Hold the checkpoint lock across the configuration write: a check followed by a
-            # separate write would let an external CLI take the lock in between, so the console
-            # would save a configuration that the running CLI never saw.
+            # separate write would let an external process take the lock in between, leaving a
+            # running worker with stale configuration.
             try:
                 with hold_checkpoint(self.accounts.state_dir(identifier)):
                     with self.lock:
                         account = self.accounts.update(identifier, data)
             except ValueError as exc:
                 if str(exc) == 'state_in_use':
-                    # The CLI took the checkpoint after the worker stopped: nothing was written,
+                    # Another process took the checkpoint after the worker stopped: nothing was written,
                     # so drop the start intent instead of leaving desired=True without a worker
                     # and without a retry (the page would otherwise stay "running" forever).
                     self._note_start_failure(identifier, exc)
@@ -293,8 +295,8 @@ class Manager:
                 except (ValueError, OSError) as exc:
                     self._note_start_failure(identifier, exc)
                     if str(exc) == 'state_in_use':
-                        # The configuration is saved and consistent (the CLI re-reads it under
-                        # the lock); only the restart is skipped because the CLI owns the run.
+                        # The configuration is saved; only the restart is skipped because another
+                        # process now owns the checkpoint.
                         return self.accounts.get(identifier)
                     raise
             return account
@@ -330,8 +332,8 @@ class Manager:
         if reason in ('service_stopping', 'account_already_running', 'account_not_found', 'account_deleting'):
             return
         if reason == 'state_in_use':
-            # The checkpoint belongs to a CLI run. Drop the web start intent without burning the
-            # restart budget or sending a false "keeps exiting" alert.
+            # The checkpoint belongs to another process. Drop the web start intent without burning
+            # the restart budget or sending a false "keeps exiting" alert.
             self.retry_at.pop(identifier, None)
             self.accounts.runtime(identifier, desired=False, error='state_in_use')
             return
@@ -386,7 +388,7 @@ class Manager:
                 if worker.result == 0:
                     self.accounts.runtime(identifier, desired=False)
                 elif worker.reason == 'state_in_use':
-                    # A CLI run took the checkpoint between the pre-launch check and startup.
+                    # Another process took the checkpoint between the pre-launch check and startup.
                     # Do not count it as an abnormal exit or alert on it.
                     self.retry_at.pop(identifier, None)
                     self.accounts.runtime(identifier, desired=False, error='state_in_use')
@@ -431,7 +433,9 @@ class Manager:
                     return
                 event = ('authentication_rejected'
                          if current.get('error') == 'authentication_rejected' else 'task_failed')
-                mailer = Mailer(account_environ(current, self.shared))
+                with self.lock:
+                    shared = dict(self.shared)
+                mailer = Mailer(account_environ(current, shared))
                 task = Task(self.accounts.state_dir(identifier), current['username'])
                 try:
                     alerts = task.data.setdefault('alerts', {})
@@ -557,20 +561,6 @@ class Manager:
         except (OSError, ValueError, AttributeError, TypeError):
             result.update(status='invalid', health={}, activities=None, my_activities=None,
                           run_log=[], school_responses={})
-        events = []
-        try:
-            fd = open_nofollow(self.accounts.state_dir(identifier) / 'events.log', os.O_RDONLY)
-            with os.fdopen(fd, 'rb') as source:
-                source.seek(0, os.SEEK_END)
-                source.seek(max(0, source.tell() - 32768))
-                for line in deque(source.read().decode('utf-8', errors='replace').splitlines(), maxlen=30):
-                    match = re.fullmatch(r'(\d+) event=([a-z_]{1,80})(?: [a-z_]+=[a-z_0-9.]+)*\n?', line)
-                    if match:
-                        events.append(dict(at=int(match[1]), event=match[2]))
-        except (OSError, ValueError):
-            # The account directory disappeared or was replaced while the event log was read.
-            pass
-        result['events'] = events
         healthy = not self.closed.is_set() and self.thread is not None and self.thread.is_alive()
         result['supervisor_healthy'] = healthy
         return result
@@ -579,11 +569,45 @@ class Manager:
         account = self.accounts.get(identifier)
         if not account['mail_enabled']:
             raise ValueError('mail_disabled')
-        mailer = Mailer(account_environ(account, self.shared))
+        with self.lock:
+            shared = dict(self.shared)
+        mailer = Mailer(account_environ(account, shared))
         try:
             mailer('test_notification')
         except Exception as exc:
             raise ValueError('mail_' + mail_failure_reason(exc)) from None
+
+    def update_shared(self, shared: Mapping[str, str]) -> list[str]:
+        """Apply updated global SMTP/gateway settings and restart active accounts cleanly."""
+        normalized = {key: shared[key] for key in (*MAIL_KEYS, 'SEU_VPN_IP') if key in shared}
+        with self.lock:
+            self.shared = normalized
+            if self.closed.is_set():
+                return []
+            targets = [
+                account['id'] for account in self.accounts.list()
+                if not account['deleting'] and (account['desired'] or account['id'] in self.workers)
+            ]
+        restarted: list[str] = []
+        for identifier in targets:
+            try:
+                with self.operation(identifier):
+                    with self.lock:
+                        if self.closed.is_set():
+                            break
+                        current = self.accounts.get(identifier)
+                        active = current['desired'] or identifier in self.workers
+                    if not active:
+                        continue
+                    self.stop(identifier, preserve=True)
+                    try:
+                        self.start(identifier, manual=False)
+                        restarted.append(identifier)
+                    except (ValueError, OSError) as exc:
+                        self._note_start_failure(identifier, exc)
+            except (ValueError, OSError):
+                continue
+        return restarted
 
     def close(self) -> None:
         self.closed.set()

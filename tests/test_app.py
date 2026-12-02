@@ -1,8 +1,4 @@
-"""Application-level offline tests with an injected school service.
-
-The helpers in this module are shared with other test modules (``from test_app import ...``),
-so their names and call signatures are kept stable across the refactors.
-"""
+"""Application-level end-to-end tests and safety regressions with an injected school service."""
 
 import base64
 import json
@@ -11,447 +7,23 @@ import sys
 import threading
 import types
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
-
-import requests
-import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+import requests
+import pytest
 
 from seu_reserve.app import (Settings, progress_rows, run, scan_delay)
 from seu_reserve.client import (AuthenticationExpired, AuthenticationRejected, RemoteError)
 from seu_reserve.model import moment, progress
 from seu_reserve.poller import Snapshot
 
-
-class School:
-    """Controlled external HTTP service; never opens a socket."""
-
-    def __init__(self, *, sms=False):
-        self.sms = sms
-        self.authenticated = False
-        self.requests = []
-        self.activities = []
-        self.mine = []
-        self.hdrs = []
-        self.server_now = None
-        self.submitted = []
-        self.submit_timeout = False
-        self.query_statuses = []
-        self.submit_replies = []
-        self.sms_sends = 0
-        self.login_reply = None
-        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-
-    def request(self, method, url, **kwargs):
-        self.requests.append((method, url, kwargs))
-        path = urlsplit(url).path
-        response = requests.Response()
-        response.url = url
-        response.status_code = 200
-        payload = {"code": 0, "data": {}}
-        if path.endswith('index.do') and self.authenticated:
-            response._content = b'<script src="indexjsp.js"></script>'
-            return response
-        if path.endswith('index.do') or path.endswith('/casLogin') and method == 'GET':
-            response.status_code = 302
-            response.headers['Location'] = 'https://auth.seu.edu.cn/dist/#/login?service=https%3A%2F%2Fvpn.seu.edu.cn%2Fcallback'
-        elif path == '/dist/':
-            response._content = b'<html>CAS</html>'
-            return response
-        elif path.endswith('authConfig'):
-            payload = {"code": 0, "data": {"security": {"csrfToken": "test-csrf"}, "isLogin": int(self.authenticated)}}
-        elif path.endswith('getChiperKey'):
-            public = self.key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-            payload = {"success": True, "publicKey": base64.urlsafe_b64encode(public).decode()}
-        elif path.endswith('casLogin'):
-            encrypted = kwargs['json'].get('mobileVerifyCode')
-            if self.sms and encrypted:
-                self.sms = self.key.decrypt(base64.b64decode(encrypted), padding.PKCS1v15()).decode() != '654321'
-            payload = {"code": 502 if self.sms else 200, "success": not self.sms,
-                       "redirectUrl": 'https%3A%2F%2Fvpn.seu.edu.cn%2Fcallback'}
-            if self.login_reply is not None:
-                payload = self.login_reply
-        elif path.endswith('sendStage2Code'):
-            assert kwargs['json'] == {'userId': 'test-user'}
-            self.sms_sends += 1
-            payload = {'code': 200}
-        elif path.endswith('loginRedirect'):
-            assert parse_qs(urlsplit(url).query)['redirectUrl'] == ['https://vpn.seu.edu.cn/callback']
-            self.authenticated = True
-        elif path.endswith('queryActivityList.do'):
-            if self.query_statuses:
-                response.status_code = self.query_statuses.pop(0)
-            datas = {'hdlbList': self.activities}
-            if self.hdrs:
-                datas['hdrsList'] = self.hdrs
-            if self.server_now is not None:
-                datas['xtdqsj'] = self.server_now
-            payload = {'code': 0, 'datas': datas}
-        elif path.endswith('queryMyActivityList.do'):
-            payload = {'code': 0, 'datas': {'wdhdList': self.mine}}
-        elif path.endswith('vcode.do'):
-            import io
-            from PIL import Image
-            image = io.BytesIO()
-            Image.new('RGB', (50, 20), 'white').save(image, format='PNG')
-            payload = {'code': 0, 'datas': {'vcode': 'data:image/png;base64,' + base64.b64encode(image.getvalue()).decode()}}
-        elif path.endswith('addReservation.do'):
-            wid = kwargs['data']['wid']
-            self.submitted.append(wid)
-            if self.submit_timeout:
-                raise requests.Timeout('SECRET must never enter logs')
-            if self.submit_replies:
-                payload = self.submit_replies.pop(0)
-                response._content = json.dumps(payload).encode()
-                return response
-            self.mine.append({**next(row for row in self.activities if row.get('WID') == wid), 'HD_WID': wid})
-            payload = {'code': 0, 'datas': 1}
-        elif path.endswith('needCaptcha'):
-            payload = {"code": 200}
-        response._content = json.dumps(payload).encode()
-        return response
-
-
-def interrupted(_):
-    raise KeyboardInterrupt
-
-
-def lecture(wid='one', **changes):
-    # Native school fields; history-oriented keywords are translated here for fixture brevity.
-    title = changes.pop('HDMC', '测试讲座')
-    category = changes.pop('HDLX_DISPLAY', '人文与科学素养系列讲座_心理健康')
-    online = changes.pop('IS_ONLINE', True)
-    start = changes.pop('KSSJ', '2030-01-01 10:00:00')
-    end = changes.pop('JSSJ', '2030-01-01 11:00:00')
-    if isinstance(title, str) and title and not title.startswith(('【线上】', '【线下】')):
-        title = ('【线上】' if online is not False else '【线下】') + title
-    row = {'WID': wid, 'HD_WID': wid, 'JZMC': title, 'JZXL_DISPLAY': category,
-           'JZDD': '线上' if online is not False else '线下',
-           'KSSJ': start, 'JSSJ': end, 'JZSJ': start, 'HDJSSJ': end,
-           'YYKSSJ': '2029-12-31 19:00:00', 'YYJSSJ': '2030-01-01 09:00:00',
-           'FBZT': '1', 'SFKSYY': 1, 'SFDK': '0', 'SFWY': '0'}
-    row.update(changes)
-    return row
-
-
-def native_activity(wid='one', *, opens='2026-10-18 12:00:00',
-                    closes='2026-10-18 13:00:00', **changes):
-    from test_activities import activity
-    return activity(wid, YYKSSJ=opens, YYJSSJ=closes, **changes)
-
-
-def diagnostics_rows(directory):
-    path = directory / 'diagnostics.jsonl'
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines()]
-
-
-def saved_task(directory):
-    return json.loads((directory / 'task.json').read_text())
-
-
-def seed_opening_selection(directory, *, start='2026-10-18T12:00:10+08:00'):
-    from seu_reserve.state import Task
-    task = Task(directory, 'test-user')
-    task.data['selection'] = dict(updated_at=0, activities=[dict(
-        wid='seeded', title='测试讲座', reason='reservation_not_started',
-        reservation_start=start, reservation_end='2026-10-18T13:00:00+08:00')])
-    task.save()
-    task.close()
-
-
-class FakePoller:
-    """Constructed replacement for ``app.ActivityPoller`` (deterministic, no thread).
-
-    The production reader only publishes a successful snapshot: a poll failure calls ``on_error``
-    and keeps the previous snapshot. The class attributes are kept because other test modules
-    configure the fake through them.
-    """
-
-    instances = []
-    next_rows = []
-    rows_override = None
-    at_offset = 0.0
-    next_error = None
-    persistent_error = None
-    next_wake_once = False
-    on_timeout = None
-    # Inert compatibility knobs for tests written against the old reader contract.
-    error_retry_after = 0.0
-    error_server_directed = False
-    publish_on_start = True
-    withhold = False
-
-    def __init__(self, query, *, interval, clock, on_exit=None, on_error=None,
-                 name='activity-poller', **_kwargs):
-        self.query = query
-        self.interval = interval
-        self.clock = clock
-        self.on_exit = on_exit
-        self.on_error = on_error
-        self.name = name
-        self.running = False
-        self.polls = 0
-        self.in_flight_since = None
-        self.auth_expired = False
-        self.exhausted = False
-        self._rows = list(FakePoller.next_rows)
-        self._snapshot = None
-        self._failed = False
-        FakePoller.instances.append(self)
-
-    def _take_error(self):
-        error = FakePoller.persistent_error
-        if error is None:
-            error = FakePoller.next_error
-            if error is not None:
-                FakePoller.next_error = None
-        return error
-
-    def poll(self):
-        self.polls += 1
-        self.in_flight_since = self.clock()
-        error = self._take_error()
-        if error is not None:
-            self.in_flight_since = None
-            self._failed = True
-            if isinstance(error, (AuthenticationExpired, AuthenticationRejected)):
-                self.auth_expired = True
-            if self.on_error is not None:
-                self.on_error(error)
-            return False
-        self._failed = False
-        rows = list(FakePoller.rows_override if FakePoller.rows_override is not None
-                    else self._rows)
-        now = self.clock() + FakePoller.at_offset
-        self._snapshot = Snapshot(rows=rows, at=now, started=now, seconds=0.0)
-        self.in_flight_since = None
-        return True
-
-    def snapshot(self):
-        if FakePoller.withhold or self._failed:
-            return self._snapshot
-        rows = FakePoller.rows_override if FakePoller.rows_override is not None else self._rows
-        now = self.clock() + FakePoller.at_offset
-        self._snapshot = Snapshot(rows=list(rows), at=now, started=now, seconds=0.0)
-        return self._snapshot
-
-    def snapshot_with_version(self):
-        return self.snapshot(), self.polls
-
-    def snapshot_for_scan(self):
-        return self.snapshot_with_version()
-
-    def start(self):
-        if self.running:
-            return
-        self.running = True
-        if FakePoller.publish_on_start:
-            self.poll()
-
-    def stop(self, *, join=True):
-        self.running = False
-        if join:
-            self.in_flight_since = None
-        if self.on_exit is not None:
-            self.on_exit()
-
-    def request_refresh(self):
-        if not self.running:
-            return 0
-        self.poll()
-        return self.polls
-
-    def reschedule(self):
-        pass
-
-    def wait_update(self, timeout, since=None):
-        """Legacy helper kept for constructed tests that used the old reader wake-up."""
-        if self.next_wake_once:
-            self.next_wake_once = False
-            return True
-        if FakePoller.on_timeout is not None:
-            FakePoller.on_timeout(timeout)
-        return False
-
-
-class FakeHistoryPoller:
-    """Constructed event-driven "my activities" owner for offline tests.
-
-    A failed refresh keeps the previous snapshot and only reports through ``on_error``; a new
-    refresh after the failure succeeds again.
-    """
-
-    rows = []
-    error = None
-    reason = None
-    seconds = 0.4
-    retry_after = 0.0
-    server_directed = False
-    starts = 0
-    events = []
-    instances = []
-
-    def __init__(self, query, *, interval, clock, on_exit=None, on_error=None, **_kwargs):
-        self.query = query
-        self.interval = interval
-        self.clock = clock
-        self.on_exit = on_exit
-        self.on_error = on_error
-        self.running = False
-        self.polls = 0
-        self.published = None
-        self.in_flight_since = None
-        self.auth_expired = False
-        self.exhausted = False
-        FakeHistoryPoller.instances.append(self)
-
-    def start(self):
-        if self.running:
-            return
-        self.running = True
-        FakeHistoryPoller.starts += 1
-        self.request_refresh()
-
-    def request_refresh(self):
-        if not self.running:
-            return 0
-        self.polls += 1
-        error = FakeHistoryPoller.error
-        if error is not None:
-            if isinstance(error, BaseException):
-                exc = error
-            else:
-                name = FakeHistoryPoller.reason or str(error)
-                if name in ('AuthenticationExpired', 'authentication_expired'):
-                    exc = AuthenticationExpired('authentication_expired')
-                else:
-                    exc = RemoteError(name)
-            if isinstance(exc, (AuthenticationExpired, AuthenticationRejected)):
-                self.auth_expired = True
-            if self.on_error is not None:
-                self.on_error(exc)
-            return self.polls
-        self.published = Snapshot(rows=list(FakeHistoryPoller.rows), at=self.clock(),
-                                  started=self.clock(), seconds=FakeHistoryPoller.seconds)
-        return self.polls
-
-    def snapshot(self):
-        return self.published
-
-    def snapshot_with_version(self):
-        return self.published, self.polls
-
-    def snapshot_for_scan(self):
-        return self.snapshot_with_version()
-
-    def stop(self, *, join=True):
-        self.running = False
-        FakeHistoryPoller.events.append('history_stop')
-        if self.on_exit is not None:
-            self.on_exit()
-
-    def reschedule(self):
-        pass
-
-
-def execute(school, directory, **options):
-    """Run one scan through the injected school, returning the process exit code.
-
-    Accepted options are the keywords of :func:`seu_reserve.app.run` plus ``settings``. The
-    direct adapter (``background_poller=False``) is the default so single-round tests stay
-    deterministic; background runs install the constructed pollers above.
-    """
-    options.setdefault('clock', lambda: moment('2026-10-18 12:00:00').timestamp())
-    options.setdefault('sleep', interrupted)
-    options.setdefault('notify', lambda _: None)
-    options.setdefault('prompt', interrupted)
-    options.setdefault('recognize', lambda image: '1234')
-    # The background poller adds real threads and requests; tests exercise it explicitly.
-    options.setdefault('background_poller', False)
-    if options['background_poller'] and options['sleep'] is interrupted:
-        def phase_sleep(seconds):
-            if FakePoller.on_timeout is not None:
-                FakePoller.on_timeout(seconds)
-            else:
-                interrupted(seconds)
-        options['sleep'] = phase_sleep
-    session = options.pop('session', school)
-    settings = options.pop('settings', Settings(state_dir=directory))
-    environ = options.pop(
-        'environ', {'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'})
-    import seu_reserve.app as app_module
-    from unittest.mock import patch
-
-    def invoke():
-        if (options['background_poller'] and isinstance(app_module.ActivityPoller, type)
-                and issubclass(app_module.ActivityPoller, FakePoller)):
-            from concurrent.futures import Future
-            # Constructed clocks/readers use immediate jobs; production threads get their own
-            # real-thread coverage in test_unified_workers.
-            class ConstructedCaptcha(app_module.CaptchaWorker):
-                def __init__(self, on_update):
-                    self.number = 0
-                    self._current = None
-                    self.on_update = on_update
-
-                def submit(self, prepare, *, generation):
-                    self.number += 1
-                    self.generation = generation
-                    self._current = Future()
-                    try:
-                        self._current.set_result(prepare())
-                    except BaseException as exc:
-                        self._current.set_exception(exc)
-                    self.on_update()
-
-                def close(self):
-                    pass
-
-            with patch.object(app_module, 'CaptchaWorker', ConstructedCaptcha):
-                return run(settings, session=session, environ=environ, **options)
-        return run(settings, session=session, environ=environ, **options)
-
-    if (options['background_poller'] and isinstance(app_module.ActivityPoller, type)
-            and issubclass(app_module.ActivityPoller, FakePoller)
-            and app_module.new_history_poller.__module__ == 'seu_reserve.app'):
-        class ConstructedHistory(FakeHistoryPoller):
-            def __init__(self, query, **kwargs):
-                super().__init__(query, **kwargs)
-                self.source = app_module.Client(school, {}, interrupted, lambda _: None)
-
-            def request_refresh(self):
-                if not self.running:
-                    return 0
-                self.polls += 1
-                try:
-                    rows = self.source.mine()
-                except Exception as exc:
-                    if isinstance(exc, (AuthenticationExpired, AuthenticationRejected)):
-                        self.auth_expired = True
-                    if self.on_error is not None:
-                        self.on_error(exc)
-                    return self.polls
-                self.published = Snapshot(rows=list(rows), at=self.clock(),
-                                          started=self.clock(),
-                                          seconds=FakeHistoryPoller.seconds)
-                return self.polls
-
-        with patch.object(app_module, 'new_history_poller', ConstructedHistory):
-            return invoke()
-    return invoke()
-
+from fakes import FakeMyActivitiesPoller, FakePoller, OPEN, School, activity, diagnostics_rows, execute, interrupted, lecture, moment, native_activity, run_constructed_opening, saved_task, seed_opening_selection
 
 def cas_login_payloads(school):
     return [kwargs['json'] for method, url, kwargs in school.requests
             if method == 'POST' and url.endswith('casLogin')]
-
-
-# --------------------------------------------------------------------------------------
-# Authentication
-# --------------------------------------------------------------------------------------
 
 def test_sms_authentication_never_queries_or_submits_business(tmp_path):
     school = School(sms=True)
@@ -463,9 +35,7 @@ def test_sms_authentication_never_queries_or_submits_business(tmp_path):
     assert 'authentication_required' in notifications
     assert not any('/modules/hdyy/' in url for _, url, _ in school.requests)
 
-
-@pytest.mark.parametrize('check_only', [False, True])
-def test_initial_gateway_dns_failure_restarts_authentication_through_app(tmp_path, check_only, capsys):
+def test_initial_gateway_dns_failure_restarts_authentication_through_app(tmp_path, capsys):
     class GatewaySchool(School):
         def __init__(self):
             super().__init__()
@@ -489,24 +59,23 @@ def test_initial_gateway_dns_failure_restarts_authentication_through_app(tmp_pat
                    environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password',
                             'SEU_VPN_IP': '192.0.2.1'}, sleep=interrupted, prompt=interrupted,
                    recognize=lambda _: '1234', notify=lambda _: None)
-    result = run(Settings(state_dir=tmp_path), check_only=check_only, **options)
-    assert result == (0 if check_only else 130)
+    result = run(Settings(state_dir=tmp_path), **options)
+    assert result == 130
     assert school.gateway_attempts[0] is False
     assert all(school.gateway_attempts[1:])
     assert [prefix for prefix, _ in school.mounts] == [
         'https://vpn.seu.edu.cn/', 'https://vpn.seu.edu.cn:443/']
     assert school.mounts[0][1] is school.mounts[1][1]
-    assert school.submitted == ([] if check_only else ['one'])
+    assert school.submitted == ['one']
     assert 'SECRET' not in capsys.readouterr().out
 
-
-def test_explicit_bad_credentials_stop_without_repeated_login(tmp_path):
+def test_explicit_bad_credentials_stop_without_repeated_login(tmp_path, capsys):
     school = School()
     school.login_reply = {'code': 500, 'info': '用户名或密码错误'}
     events = []
     assert execute(school, tmp_path, notify=events.append) == 1
     assert events == ['authentication_rejected']
-    lines = (tmp_path / 'events.log').read_text().splitlines()
+    lines = capsys.readouterr().out.splitlines()
     assert sum(line.split(' ', 1)[-1] == 'event=authentication_rejected' for line in lines) == 1
     saved = saved_task(tmp_path)
     assert 'authentication_rejected' in saved['alerts']
@@ -514,17 +83,14 @@ def test_explicit_bad_credentials_stop_without_repeated_login(tmp_path):
     assert len([url for method, url, _ in school.requests
                 if method == 'POST' and url.endswith('casLogin')]) == 1
 
-    # A restart rejected again writes one event line but sends no duplicate alert mail.
+    # A restart rejected again prints one event line but sends no duplicate alert mail.
     rejected = School()
     rejected.login_reply = {'code': 500, 'info': '用户名或密码错误'}
-    before = (tmp_path / 'events.log').read_text()
     assert execute(rejected, tmp_path, notify=events.append) == 1
-    appended = (tmp_path / 'events.log').read_text()[len(before):]
-    assert appended.count('event=authentication_rejected') == 1
+    assert capsys.readouterr().out.count('event=authentication_rejected') == 1
     assert events == ['authentication_rejected']
 
-
-def test_sms_is_only_sent_on_user_command_and_challenge_email_is_not_repeated(tmp_path):
+def test_sms_is_only_sent_on_user_command_and_challenge_email_is_not_repeated(tmp_path, capsys):
     school = School(sms=True)
     school.activities = [lecture()]
     answers = iter(['send', '111111', '654321'])
@@ -532,8 +98,7 @@ def test_sms_is_only_sent_on_user_command_and_challenge_email_is_not_repeated(tm
     assert execute(school, tmp_path, prompt=lambda _: next(answers), notify=events.append) == 130
     assert school.sms_sends == 1
     assert events == ['authentication_required']
-    assert 'event=reservation_succeeded' in (tmp_path / 'events.log').read_text()
-
+    assert 'event=reservation_succeeded' in capsys.readouterr().out
 
 def test_unknown_authentication_challenge_waits_without_business_requests(tmp_path):
     school = School()
@@ -542,7 +107,6 @@ def test_unknown_authentication_challenge_waits_without_business_requests(tmp_pa
     assert execute(school, tmp_path, notify=events.append) == 130
     assert events == ['authentication_required']
     assert not school.submitted
-
 
 @pytest.mark.parametrize('mail', [
     {'SMTP_USERNAME': 'sender@gmail.com'},
@@ -567,10 +131,9 @@ def test_invalid_mail_configuration_explains_startup_failure_without_network(tmp
     assert run(Settings(state_dir=tmp_path), background_poller=False, session=school, environ=env) == 1
     output = capsys.readouterr().out
     assert 'event=mail_configuration_invalid' in output
-    assert all(key in output for key in ('.env', 'SMTP_HOST', 'MAIL_FROM', 'MAIL_TO'))
+    assert all(key in output for key in ('config.json', '系统设置', '收信邮箱'))
     assert 'SECRET' not in output
     assert not school.requests
-
 
 @pytest.mark.parametrize('mail', [{}, {
     'SMTP_HOST': '', 'SMTP_PORT': '465', 'SMTP_USERNAME': '',
@@ -588,8 +151,7 @@ def test_no_mail_configuration_still_books_and_records_success(tmp_path, monkeyp
     assert school.submitted == ['one']
     assert saved_task(tmp_path)['status'] == 'scanning'
     assert 'event=reservation_succeeded' in capsys.readouterr().out
-    assert 'event=reservation_succeeded' in (tmp_path / 'events.log').read_text()
-
+    assert not (tmp_path / 'events.log').exists()
 
 @pytest.mark.parametrize('username', [None, 'sender@gmail.com', 'sender@qq.com',
                                      'sender@163.com', 'sender@126.com'])
@@ -643,12 +205,12 @@ def test_default_email_contains_only_event_and_mail_failure_does_not_repeat_book
     assert '不再自动预约' in body and '需要你操作' in body and '进度：' in body
     assert 'PRIVATE TITLE' not in body
     assert '事件：' not in body and '本地状态命令' not in body
-    assert 'SECRET' not in capsys.readouterr().out
-    assert 'event=notification_failed' in (tmp_path / 'events.log').read_text()
+    output = capsys.readouterr().out
+    assert 'SECRET' not in output
+    assert 'event=notification_failed' in output
     school.fail_activities = False
     assert execute(school, tmp_path) == 130
     assert school.submitted == ['one']
-
 
 def test_success_mail_is_sent_asynchronously_when_enabled(tmp_path):
     school = School()
@@ -665,30 +227,18 @@ def test_success_mail_is_sent_asynchronously_when_enabled(tmp_path):
     assert sent.wait(2)
     assert events == ['reservation_succeeded']
 
-
-# --------------------------------------------------------------------------------------
-# Read-only checks
-# --------------------------------------------------------------------------------------
-
-def test_read_only_check_fetches_captcha_without_creating_task_or_submitting(tmp_path):
-    school = School()
-    school.activities = [lecture()]
-    directory = tmp_path / 'unused-state'
-    assert execute(school, directory, check_only=True) == 0
-    assert school.submitted == []
-    assert any(urlsplit(url).path.endswith('vcode.do') for _, url, _ in school.requests)
-    assert not directory.exists()
-
-
-@pytest.mark.parametrize('endpoint, stage', [
-    ('index.do', 'authentication'),
-    ('queryMyActivityList.do', 'my_activities'),
-    ('queryActivityList.do', 'activities'),
-    ('vcode.do', 'captcha'),
+@pytest.mark.parametrize('endpoint', [
+    'index.do',
+    'queryMyActivityList.do',
+    'queryActivityList.do',
+    'vcode.do',
 ])
-def test_read_only_http_failure_reports_stage_and_status_without_response_data(
-        tmp_path, capsys, endpoint, stage):
+def test_http_failure_records_safe_reason_without_leaking_response_data(tmp_path, capsys, endpoint):
     class FailedSchool(School):
+        def __init__(self):
+            super().__init__()
+            self.activities = [lecture()]
+
         def request(self, method, url, **kwargs):
             response = super().request(method, url, **kwargs)
             if urlsplit(url).path.endswith(endpoint):
@@ -697,13 +247,11 @@ def test_read_only_http_failure_reports_stage_and_status_without_response_data(
             return response
 
     school = FailedSchool()
-    directory = tmp_path / 'unused-state'
-    assert execute(school, directory, check_only=True) == 1
-    assert capsys.readouterr().out.splitlines()[-1] == (
-        f'event=task_failed stage={stage} reason=http_failure http_status=502')
-    assert not directory.exists()
+    assert execute(school, tmp_path) == 130
+    saved = saved_task(tmp_path)
+    assert saved['health']['last_error'] == 'http_failure'
+    assert 'SECRET' not in capsys.readouterr().out
     assert not school.submitted
-
 
 @pytest.mark.parametrize('error, reason', [
     (requests.exceptions.SSLError, 'tls_failure'),
@@ -712,18 +260,15 @@ def test_read_only_http_failure_reports_stage_and_status_without_response_data(
     (requests.ConnectionError, 'connection_failure'),
     (requests.RequestException, 'network_failure'),
 ])
-def test_read_only_network_failure_reports_safe_reason(tmp_path, capsys, error, reason):
+def test_network_failure_records_safe_reason_without_secrets(tmp_path, capsys, error, reason):
     class FailedSchool(School):
         def request(self, method, url, **kwargs):
             assert kwargs['verify'] is True
             raise error('SECRET URL, account, password and ticket')
 
-    directory = tmp_path / 'unused-state'
-    assert execute(FailedSchool(), directory, check_only=True) == 1
-    extra = ' host=ehall.seu.edu.cn tls_reason=unknown' if error is requests.exceptions.SSLError else ''
-    assert capsys.readouterr().out == f'event=task_failed stage=authentication reason={reason}{extra}\n'
-    assert not directory.exists()
-
+    assert execute(FailedSchool(), tmp_path) == 130
+    assert saved_task(tmp_path)['health']['last_error'] == reason
+    assert 'SECRET' not in capsys.readouterr().out
 
 @pytest.mark.parametrize('tls_reason, proxy_used', [
     ('CERTIFICATE_VERIFY_FAILED', False),
@@ -734,8 +279,10 @@ def test_read_only_network_failure_reports_safe_reason(tmp_path, capsys, error, 
     ('TLSV1_ALERT_PROTOCOL_VERSION', False),
     ('WRONG_VERSION_NUMBER', True),
 ])
-def test_read_only_tls_diagnostic_does_not_expose_proxy_or_exception(
+def test_tls_diagnostic_does_not_expose_proxy_or_exception(
         tmp_path, capsys, monkeypatch, tls_reason, proxy_used):
+    from seu_reserve.client import Client
+
     with requests.Session() as session:
         session.trust_env = False
         if proxy_used:
@@ -747,26 +294,33 @@ def test_read_only_tls_diagnostic_does_not_expose_proxy_or_exception(
             raise requests.exceptions.SSLError(f'[SSL: {tls_reason}] SECRET URL and ticket')
 
         monkeypatch.setattr(session, 'send', fail)
-        directory = tmp_path / 'unused-state'
-        assert run(Settings(state_dir=directory), background_poller=False, session=session,
-                   environ={}, check_only=True) == 1
-    assert capsys.readouterr().out == (
-        'event=task_failed stage=authentication reason=tls_failure host=ehall.seu.edu.cn '
-        f'tls_reason={tls_reason.lower()} proxy_used={str(proxy_used).lower()}\n')
-    assert not directory.exists()
+        with pytest.raises(RemoteError) as info:
+            Client(session, {}, interrupted, lambda _: None).authenticate()
+        assert str(info.value) == 'tls_failure'
+        assert info.value.host == 'ehall.seu.edu.cn'
+        assert info.value.tls_reason == tls_reason.lower()
+        assert info.value.proxy_used is proxy_used
+        assert run(Settings(state_dir=tmp_path), background_poller=False, session=session,
+                   environ={'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password'},
+                   sleep=interrupted, prompt=interrupted) == 130
+    assert saved_task(tmp_path)['health']['last_error'] == 'tls_failure'
+    assert 'SECRET' not in capsys.readouterr().out
+    assert 'SECRET' not in (tmp_path / 'diagnostics.jsonl').read_text()
 
-
-@pytest.mark.parametrize('error', [ValueError, OSError])
-def test_read_only_local_error_does_not_echo_exception(tmp_path, capsys, monkeypatch, error):
+@pytest.mark.parametrize('error, exit_code, expected_last_error', [
+    (ValueError, 130, 'invalid_activity_data'),
+    (OSError, 1, 'configuration_or_state_invalid'),
+])
+def test_local_error_in_mine_does_not_echo_exception(tmp_path, capsys, monkeypatch, error, exit_code, expected_last_error):
     def fail(_):
         raise error('SECRET input')
     monkeypatch.setattr('seu_reserve.client.Client.mine', fail)
-    assert execute(School(), tmp_path / 'unused-state', check_only=True) == 1
-    assert capsys.readouterr().out == (
-        f'event=task_failed stage=my_activities reason={error.__name__}\n')
+    assert execute(School(), tmp_path) == exit_code
+    assert saved_task(tmp_path)['health']['last_error'] == expected_last_error
+    assert 'SECRET' not in capsys.readouterr().out
+    assert 'SECRET' not in (tmp_path / 'task.json').read_text()
 
-
-def test_read_only_check_passes_cas_browser_user_agent_requirement(tmp_path, capsys):
+def test_login_passes_cas_browser_user_agent_requirement(tmp_path, capsys):
     class BrowserOnlySchool(School):
         def request(self, method, url, **kwargs):
             response = super().request(method, url, **kwargs)
@@ -776,16 +330,11 @@ def test_read_only_check_passes_cas_browser_user_agent_requirement(tmp_path, cap
             return response
 
     school = BrowserOnlySchool()
-    assert execute(school, tmp_path / 'unused-state', check_only=True) == 0
-    assert 'event=read_only_complete' in capsys.readouterr().out
+    assert execute(school, tmp_path) == 130
+    assert 'event=authentication_succeeded' in capsys.readouterr().out
     assert not school.submitted
 
-
-# --------------------------------------------------------------------------------------
-# Submission results and run log
-# --------------------------------------------------------------------------------------
-
-def test_successful_receipt_records_confirmed_reservation_and_views(tmp_path):
+def test_successful_receipt_records_confirmed_reservation_and_views(tmp_path, capsys):
     school = School()
     school.activities = [lecture(), lecture('two')]
     events = []
@@ -799,7 +348,7 @@ def test_successful_receipt_records_confirmed_reservation_and_views(tmp_path):
     assert set(confirmed) == {'one'}
     assert confirmed['one']['title'] == '【线上】测试讲座'
     assert confirmed['one']['category'] == '人文与科学素养系列讲座_心理健康'
-    assert (tmp_path / 'events.log').read_text().count('event=reservation_succeeded') == 1
+    assert capsys.readouterr().out.count('event=reservation_succeeded') == 1
     my_rows = saved['my_activities_snapshot']['rows']
     assert any(row['wid'] == 'one' and row['status'] == 'reserved' for row in my_rows)
     run_log = saved['run_log']
@@ -815,7 +364,6 @@ def test_successful_receipt_records_confirmed_reservation_and_views(tmp_path):
     # A restart must not resubmit the confirmed lecture.
     assert execute(school, tmp_path) == 130
     assert school.submitted == ['one']
-
 
 def test_activities_and_my_activities_snapshots_follow_the_contract(tmp_path):
     school = School()
@@ -841,7 +389,6 @@ def test_activities_and_my_activities_snapshots_follow_the_contract(tmp_path):
                            'status', 'counted'}
     assert booked['wid'] == 'booked' and booked['status'] == 'reserved' and booked['counted'] is True
 
-
 @pytest.mark.parametrize('reply, outcome', [
     ({'code': 0, 'datas': 1}, 'success'),
     ({'code': '0', 'datas': '1'}, 'success'),
@@ -866,7 +413,6 @@ def test_only_code_and_datas_together_confirm_a_reservation(tmp_path, reply, out
         assert not saved['confirmed_reservations']
         assert saved['status'] == 'scanning' and saved['activity'] == ''
 
-
 def test_rejected_receipt_keeps_message_private_and_redacts_response(tmp_path):
     school = School()
     school.activities = [native_activity()]
@@ -888,7 +434,6 @@ def test_rejected_receipt_keeps_message_private_and_redacts_response(tmp_path):
     assert 'SECRET' not in (tmp_path / 'task.json').read_text()
     assert '验证码' not in json.dumps(saved, ensure_ascii=False)
 
-
 def test_not_started_receipt_is_retried_on_the_next_round(tmp_path):
     school = School()
     school.activities = [native_activity()]
@@ -903,7 +448,6 @@ def test_not_started_receipt_is_retried_on_the_next_round(tmp_path):
     assert outcomes[-1] == 'success'
     replies = [row for row in diagnostics_rows(tmp_path) if row['event'] == 'submission_reply']
     assert [row['outcome'] for row in replies] == ['not_started', 'success']
-
 
 def test_transport_failure_records_request_error_and_does_not_confirm(tmp_path):
     class TimeoutSchool(School):
@@ -927,7 +471,6 @@ def test_transport_failure_records_request_error_and_does_not_confirm(tmp_path):
     assert errors and errors[-1]['endpoint'] == 'addReservation.do'
     assert errors[-1]['message'] == 'network_timeout'
     assert saved.get('retry_at') is None and saved.get('pending') is None
-
 
 @pytest.mark.parametrize('before_send', [False, True], ids=['tcp-connect-timeout', 'tls-timeout'])
 def test_connection_failure_does_not_leave_the_task_pending(tmp_path, before_send):
@@ -953,7 +496,6 @@ def test_connection_failure_does_not_leave_the_task_pending(tmp_path, before_sen
     error = next(entry for entry in saved['run_log'] if entry['kind'] == 'request_error')
     assert error['request_not_sent'] is True
 
-
 def test_success_reply_survives_restart_without_resubmission(tmp_path):
     school = School()
     first, conflicting = lecture('one'), lecture('two')
@@ -966,17 +508,11 @@ def test_success_reply_survives_restart_without_resubmission(tmp_path):
     assert saved['status'] == 'scanning' and not saved.get('holds')
     assert 'one' in saved['confirmed_reservations']
     assert saved['my_activities_snapshot']['rows'][0]['wid'] == 'one'
-    assert 'event=reservation_succeeded' in (tmp_path / 'events.log').read_text()
 
     school.activities = [conflicting]
     assert execute(school, tmp_path) == 130
     assert school.submitted == ['one']
     assert saved_task(tmp_path)['status'] == 'scanning'
-
-
-# --------------------------------------------------------------------------------------
-# Selection, conflicts and response validation
-# --------------------------------------------------------------------------------------
 
 def test_school_reservation_fields_preserve_conflicts_including_touching_times(tmp_path):
     school = School()
@@ -989,14 +525,12 @@ def test_school_reservation_fields_preserve_conflicts_including_touching_times(t
     assert execute(school, tmp_path, sleep=interrupted) == 130
     assert school.submitted == ['later']
 
-
 def test_school_cancelled_activity_does_not_block_booking(tmp_path):
     school = School()
     school.mine = [{'WID': 'reservation-row', 'HD_WID': 'one', 'FBZT': '-1'}]
     school.activities = [lecture()]
     assert execute(school, tmp_path, sleep=interrupted) == 130
     assert school.submitted == ['one']
-
 
 @pytest.mark.parametrize('changes', [{'FBZT': 'unknown'}, {'HD_WID': None}, {'HD_WID': None},
                                      {'JZSJ': 'invalid'}, {'HDJSSJ': None}])
@@ -1007,7 +541,6 @@ def test_unknown_school_reservation_fields_still_block_submission(tmp_path, chan
     school.activities = [lecture()]
     assert execute(school, tmp_path, sleep=interrupted) == 130
     assert not school.submitted
-
 
 @pytest.mark.parametrize('payload', [
     {'code': False, 'datas': {'hdlbList': [lecture()]}},
@@ -1026,7 +559,6 @@ def test_invalid_business_response_never_allows_submission(tmp_path, payload):
     school.activities = [lecture()]
     assert execute(school, tmp_path, sleep=interrupted) == 130
     assert school.submitted == []
-
 
 @pytest.mark.parametrize('changes, filters, mine', [
     ({'HDLX_DISPLAY': '未允许类别'}, {'titles': ('测试讲座',)}, []),
@@ -1048,7 +580,6 @@ def test_all_filters_and_conflict_uncertainty_block_booking(tmp_path, changes, f
                    sleep=interrupted) == 130
     assert school.submitted == []
 
-
 def test_category_order_precedes_time_and_title_order(tmp_path):
     school = School()
     school.activities = [lecture('early', HDMC='first title',
@@ -1059,13 +590,11 @@ def test_category_order_precedes_time_and_title_order(tmp_path):
     assert execute(school, tmp_path, settings=settings) == 130
     assert school.submitted == ['late']
 
-
 def test_corrupt_checkpoint_stops_before_any_network_request(tmp_path):
     school = School()
     (tmp_path / 'task.json').write_text('{invalid')
     assert execute(school, tmp_path) == 1
     assert not school.requests
-
 
 @pytest.mark.parametrize('version', [1, 2, 4])
 def test_older_or_unknown_task_versions_are_rejected(tmp_path, version):
@@ -1074,7 +603,6 @@ def test_older_or_unknown_task_versions_are_rejected(tmp_path, version):
         {'version': version, 'account': 'x', 'status': 'scanning', 'activity': ''}))
     assert execute(school, tmp_path) == 1
     assert not school.requests
-
 
 @pytest.mark.parametrize('target', [
     'http://auth.seu.edu.cn/unsafe', 'https://attacker.example/collect?ticket=SECRET',
@@ -1092,7 +620,6 @@ def test_redirects_cannot_send_credentials_or_tickets_to_untrusted_origins(tmp_p
     assert execute(school, tmp_path, sleep=interrupted) == 1
     assert len(school.requests) == 1
     assert 'SECRET' not in capsys.readouterr().out
-
 
 def test_gateway_steps_and_application_cas_reuse_preserve_service_but_use_https(tmp_path, capsys):
     class GatewaySchool(School):
@@ -1133,14 +660,12 @@ def test_gateway_steps_and_application_cas_reuse_preserve_service_but_use_https(
                for _, url, kwargs in school.requests)
     assert 'SIMULATED_TICKET' not in capsys.readouterr().out
 
-
 def test_withdrawn_record_does_not_block_a_conflicting_candidate(tmp_path):
     school = School()
     school.activities = [lecture('new')]
     school.mine = [{**lecture('old'), 'HD_WID': 'old', 'FBZT': '-1'}]
     assert execute(school, tmp_path) == 130
     assert school.submitted == ['new']
-
 
 def test_ocr_model_is_warmed_once_before_the_first_submission(tmp_path, monkeypatch):
     created = []
@@ -1170,19 +695,13 @@ def test_ocr_model_is_warmed_once_before_the_first_submission(tmp_path, monkeypa
     assert started['captcha_seconds'] >= 0
     assert started['ocr_seconds'] >= 0
 
-
 def test_non_ascii_ocr_is_retried_without_submitting(tmp_path):
     school = School()
     school.activities = [lecture()]
     assert execute(school, tmp_path, recognize=lambda _: '中文验证码') == 130
     assert school.submitted == []
 
-
-# --------------------------------------------------------------------------------------
-# Query failure alerts
-# --------------------------------------------------------------------------------------
-
-def test_query_failure_alerts_once_after_five_minutes_and_recovery_clears_it(tmp_path):
+def test_query_failure_alerts_once_after_five_minutes_and_recovery_clears_it(tmp_path, capsys):
     school = School()
     school.activities = [lecture(SFKSYY=0)]
     school.query_statuses = [503] * 400
@@ -1208,13 +727,13 @@ def test_query_failure_alerts_once_after_five_minutes_and_recovery_clears_it(tmp
         delays.append(seconds)
         raise KeyboardInterrupt
 
+    capsys.readouterr()
     assert execute(school, tmp_path, notify=events.append, sleep=stop, clock=lambda: now) == 130
     assert events == ['query_failure']
-    assert 'event=query_recovered' in (tmp_path / 'events.log').read_text()
+    assert 'event=query_recovered' in capsys.readouterr().out
     recovered = saved_task(tmp_path)
     assert 'query_failure_since' not in recovered
     assert 'query_failure' not in recovered.get('alerts', {})
-
 
 def test_unsupported_activity_schema_alerts_instead_of_looking_like_empty_list(tmp_path):
     school = School()
@@ -1230,56 +749,6 @@ def test_unsupported_activity_schema_alerts_instead_of_looking_like_empty_list(t
     assert execute(school, tmp_path, notify=events.append, sleep=stop_after_three) == 130
     assert events == []
     assert school.submitted == []
-
-
-# --------------------------------------------------------------------------------------
-# Opening preparation (constructed readers, deterministic clock)
-# --------------------------------------------------------------------------------------
-
-def run_constructed_opening(school, directory, monkeypatch, *, opening='2026-10-18 12:00:10',
-                            clock_start=None, stop_after=None, session=None):
-    """Run one deterministic opening scan with the constructed readers installed."""
-    import seu_reserve.app as app_module
-    monkeypatch.setattr(app_module, 'ActivityPoller', FakePoller)
-    monkeypatch.setattr(app_module, 'new_history_poller', FakeHistoryPoller)
-    seed_opening_selection(directory, start=moment(opening).isoformat(timespec='seconds'))
-    FakePoller.instances.clear()
-    FakePoller.rows_override = None
-    FakePoller.at_offset = 0.0
-    FakePoller.next_error = None
-    FakePoller.persistent_error = None
-    FakePoller.next_wake_once = False
-    FakePoller.withhold = False
-    FakeHistoryPoller.rows = []
-    FakeHistoryPoller.error = None
-    FakeHistoryPoller.events = []
-    FakeHistoryPoller.starts = 0
-    rows = [native_activity(opens=opening, closes='2030-01-01 09:00:00', SFKSYY=0,
-                            YYRS=0, HDZRS=10)]
-    FakePoller.next_rows = list(rows)
-    school.activities = list(rows)
-    now = [clock_start if clock_start is not None else moment(opening).timestamp() - 10]
-    waits = []
-
-    def wait(seconds):
-        waits.append(seconds)
-        now[0] += max(seconds, 0.0)
-        if stop_after is not None and len(waits) >= stop_after:
-            raise KeyboardInterrupt
-        if school.submitted:
-            raise KeyboardInterrupt
-
-    FakePoller.on_timeout = wait
-    try:
-        result = execute(school, directory, clock=lambda: now[0], sleep=wait,
-                         background_poller=True, settings=Settings(state_dir=directory),
-                         **({'session': session} if session is not None else {}))
-    finally:
-        FakePoller.on_timeout = None
-        FakePoller.next_rows = []
-        FakePoller.rows_override = None
-    return result, waits
-
 
 def test_fast_opening_warms_the_submission_session_and_prefetches_once(tmp_path, monkeypatch):
     school = School()
@@ -1299,7 +768,6 @@ def test_fast_opening_warms_the_submission_session_and_prefetches_once(tmp_path,
     reply = next(line for line in lines if line['event'] == 'submission_reply')
     assert 'connect_seconds' in reply
     assert school.submitted == ['one']
-
 
 def test_captcha_prefetch_starts_at_fast_opening_and_keeps_its_budget(tmp_path, monkeypatch):
     timeouts = []
@@ -1323,7 +791,6 @@ def test_captcha_prefetch_starts_at_fast_opening_and_keeps_its_budget(tmp_path, 
     assert submitted and submitted[0]['captcha_source'] == 'prefetch'
     assert school.submitted == ['one']
 
-
 def test_captcha_prefetch_failure_is_retried_before_the_opening(tmp_path, monkeypatch):
     attempts = {'vcode': 0}
 
@@ -1344,7 +811,6 @@ def test_captcha_prefetch_failure_is_retried_before_the_opening(tmp_path, monkey
     submitted = [line for line in lines if line['event'] == 'submission_started']
     assert submitted and submitted[0]['captcha_source'] == 'prefetch'
     assert school.submitted == ['one']
-
 
 def test_rejected_prefetched_captcha_falls_back_to_a_fresh_fetch(tmp_path):
     school = School()
@@ -1368,9 +834,8 @@ def test_rejected_prefetched_captcha_falls_back_to_a_fresh_fetch(tmp_path):
     assert school.submitted == ['one', 'one']
     assert len([1 for _, url, _ in school.requests if url.endswith('vcode.do')]) >= 2
 
-
 def test_preparation_targets_the_next_not_yet_open_lecture(tmp_path):
-    from test_activities import activity
+    from fakes import activity
     school = School()
     school.activities = [
         activity('full', HDZRS=100, YYRS=100, YYKSSJ='2026-10-18 12:00:00',
@@ -1400,24 +865,19 @@ def test_preparation_targets_the_next_not_yet_open_lecture(tmp_path):
     assert not any(line['event'] == 'prewarm_history_requested' and line['at'] >= opening_start
                    for line in lines)
 
-
-# --------------------------------------------------------------------------------------
-# Background readers, phase behaviour and reader shutdown
-# --------------------------------------------------------------------------------------
-
 def test_normal_background_readers_publish_views_without_main_queries(tmp_path, monkeypatch):
     import seu_reserve.app as app_module
     monkeypatch.setattr(app_module, 'ActivityPoller', FakePoller)
-    monkeypatch.setattr(app_module, 'new_history_poller', FakeHistoryPoller)
+    monkeypatch.setattr(app_module, 'new_history_poller', FakeMyActivitiesPoller)
     FakePoller.instances.clear()
     FakePoller.next_rows = [lecture()]
     FakePoller.rows_override = None
     FakePoller.next_error = None
     FakePoller.withhold = False
     FakePoller.at_offset = 0.0
-    FakeHistoryPoller.rows = []
-    FakeHistoryPoller.error = None
-    FakeHistoryPoller.starts = 0
+    FakeMyActivitiesPoller.rows = []
+    FakeMyActivitiesPoller.error = None
+    FakeMyActivitiesPoller.starts = 0
     school = School()
     school.activities = list(FakePoller.next_rows)
     assert execute(school, tmp_path, background_poller=True,
@@ -1429,22 +889,21 @@ def test_normal_background_readers_publish_views_without_main_queries(tmp_path, 
     assert any(row['wid'] == 'one' and row['status'] == 'reserved' for row in my_rows)
     # All list reads were served from background owners, not the main thread's session.
     assert not any(url.endswith('queryActivityList.do') for _, url, _ in school.requests)
-    assert FakeHistoryPoller.starts == 1
-
+    assert FakeMyActivitiesPoller.starts == 1
 
 def test_reader_failure_is_only_reported_in_the_run_log(tmp_path, monkeypatch):
     import seu_reserve.app as app_module
     monkeypatch.setattr(app_module, 'ActivityPoller', FakePoller)
-    monkeypatch.setattr(app_module, 'new_history_poller', FakeHistoryPoller)
+    monkeypatch.setattr(app_module, 'new_history_poller', FakeMyActivitiesPoller)
     FakePoller.instances.clear()
     FakePoller.next_rows = []
     FakePoller.rows_override = None
     FakePoller.next_error = requests.Timeout('constructed list failure')
     FakePoller.withhold = False
     FakePoller.at_offset = 0.0
-    FakeHistoryPoller.rows = []
-    FakeHistoryPoller.error = None
-    FakeHistoryPoller.starts = 0
+    FakeMyActivitiesPoller.rows = []
+    FakeMyActivitiesPoller.error = None
+    FakeMyActivitiesPoller.starts = 0
     now = [1000.0]
     waits = []
 
@@ -1459,26 +918,25 @@ def test_reader_failure_is_only_reported_in_the_run_log(tmp_path, monkeypatch):
                    sleep=wait, settings=Settings(state_dir=tmp_path, prewarm=False,
                                                  captcha_prefetch=False)) == 130
     assert len(FakePoller.instances) == 1
-    assert FakeHistoryPoller.starts == 1
+    assert FakeMyActivitiesPoller.starts == 1
     saved = saved_task(tmp_path)
     errors = [entry for entry in saved['run_log'] if entry['kind'] == 'request_error']
     assert any(entry.get('endpoint') == 'queryActivityList.do' for entry in errors)
     assert saved['status'] == 'scanning'
     assert not saved.get('retry_at')
 
-
 def test_a_failing_history_owner_never_becomes_a_sync_main_query(tmp_path, monkeypatch):
     import seu_reserve.app as app_module
     monkeypatch.setattr(app_module, 'ActivityPoller', FakePoller)
-    monkeypatch.setattr(app_module, 'new_history_poller', FakeHistoryPoller)
+    monkeypatch.setattr(app_module, 'new_history_poller', FakeMyActivitiesPoller)
     FakePoller.instances.clear()
     FakePoller.next_rows = [lecture()]
     FakePoller.rows_override = None
     FakePoller.next_error = None
     FakePoller.withhold = False
     FakePoller.at_offset = 0.0
-    FakeHistoryPoller.rows = []
-    FakeHistoryPoller.error = RemoteError('network_timeout')
+    FakeMyActivitiesPoller.rows = []
+    FakeMyActivitiesPoller.error = RemoteError('network_timeout')
     now = [1000.0]
     waits = []
 
@@ -1500,11 +958,10 @@ def test_a_failing_history_owner_never_becomes_a_sync_main_query(tmp_path, monke
     errors = [entry for entry in saved['run_log'] if entry['kind'] == 'request_error']
     assert any(entry.get('endpoint') == 'queryMyActivityList.do' for entry in errors)
 
-
 def test_phase_change_does_not_add_a_history_query(tmp_path, monkeypatch):
     import seu_reserve.app as app_module
 
-    class CountingHistory(FakeHistoryPoller):
+    class CountingHistory(FakeMyActivitiesPoller):
         refreshes = 0
 
         def request_refresh(self):
@@ -1517,7 +974,7 @@ def test_phase_change_does_not_add_a_history_query(tmp_path, monkeypatch):
     FakePoller.rows_override = None
     FakePoller.next_error = None
     FakePoller.at_offset = 0.0
-    FakeHistoryPoller.rows = []
+    FakeMyActivitiesPoller.rows = []
     CountingHistory.refreshes = 0
     CountingHistory.starts = 0
     school = School()
@@ -1547,19 +1004,18 @@ def test_phase_change_does_not_add_a_history_query(tmp_path, monkeypatch):
     # Authentication is the only baseline refresh event here (slow -> normal adds none).
     assert CountingHistory.refreshes == 1
 
-
 def test_old_snapshot_remains_usable_without_a_sync_fallback(tmp_path, monkeypatch):
     import seu_reserve.app as app_module
     monkeypatch.setattr(app_module, 'ActivityPoller', FakePoller)
-    monkeypatch.setattr(app_module, 'new_history_poller', FakeHistoryPoller)
+    monkeypatch.setattr(app_module, 'new_history_poller', FakeMyActivitiesPoller)
     FakePoller.instances.clear()
     FakePoller.rows_override = None
     FakePoller.next_error = None
     FakePoller.withhold = False
     FakePoller.next_rows = [lecture()]
     FakePoller.at_offset = -300
-    FakeHistoryPoller.rows = []
-    FakeHistoryPoller.error = None
+    FakeMyActivitiesPoller.rows = []
+    FakeMyActivitiesPoller.error = None
     seed_opening_selection(tmp_path, start='2026-10-18T12:01:00+08:00')
     school = School()
     school.activities = list(FakePoller.next_rows)
@@ -1579,7 +1035,6 @@ def test_old_snapshot_remains_usable_without_a_sync_fallback(tmp_path, monkeypat
     assert school.submitted == ['one']
     assert not any(url.endswith('queryActivityList.do') for _, url, _ in school.requests)
 
-
 def test_in_flight_reader_is_not_replaced_until_its_request_finishes(tmp_path, monkeypatch):
     """An expired reader whose request has not returned keeps the endpoint until it finishes."""
     import seu_reserve.app as app_module
@@ -1593,7 +1048,7 @@ def test_in_flight_reader_is_not_replaced_until_its_request_finishes(tmp_path, m
             self.index = ExpiringPoller.created
 
     monkeypatch.setattr(app_module, 'ActivityPoller', ExpiringPoller)
-    monkeypatch.setattr(app_module, 'new_history_poller', FakeHistoryPoller)
+    monkeypatch.setattr(app_module, 'new_history_poller', FakeMyActivitiesPoller)
     FakePoller.instances.clear()
     FakePoller.on_timeout = None
     FakePoller.rows_override = None
@@ -1601,9 +1056,9 @@ def test_in_flight_reader_is_not_replaced_until_its_request_finishes(tmp_path, m
     FakePoller.next_error = None
     FakePoller.withhold = False
     FakePoller.at_offset = 0.0
-    FakeHistoryPoller.rows = []
-    FakeHistoryPoller.error = None
-    FakeHistoryPoller.starts = 0
+    FakeMyActivitiesPoller.rows = []
+    FakeMyActivitiesPoller.error = None
+    FakeMyActivitiesPoller.starts = 0
     ExpiringPoller.created = 0
     now = [moment('2026-10-18 12:00:00').timestamp()]
     waits = []
@@ -1635,7 +1090,6 @@ def test_in_flight_reader_is_not_replaced_until_its_request_finishes(tmp_path, m
     assert FakePoller.instances[0].index == 1
     assert FakePoller.instances[1].index == 2
 
-
 def test_scan_delay_uses_random_phases_and_wakes_at_each_boundary(monkeypatch):
     import seu_reserve.app as app_module
     monkeypatch.setattr(app_module.random, 'uniform', lambda low, high: high)
@@ -1660,7 +1114,6 @@ def test_scan_delay_uses_random_phases_and_wakes_at_each_boundary(monkeypatch):
     assert scan_delay([], start + 10, 0, 5, known) == (1.5, True)
     assert scan_delay([], start + 300, 0, 5, known) == (6, False)
 
-
 def test_random_schedule_uses_both_ends_of_each_range_and_prioritizes_overlaps(monkeypatch):
     import seu_reserve.app as app_module
     windows = [(1000, 1300), (1080, 1380)]
@@ -1677,7 +1130,6 @@ def test_random_schedule_uses_both_ends_of_each_range_and_prioritizes_overlaps(m
     assert scan_delay([], 1380, 100, 5, windows) == (0, False)
     assert draws == [(.05, .1), (.5, 1.5), (.05, .1), (4, 6)]
     assert scan_delay([], 1020, 0, 5, [(1000, 1020)]) == (4, False)
-
 
 def test_opening_targets_retire_only_on_explicit_evidence_and_keep_missing_siblings():
     from seu_reserve.app import merge_openings, opening_windows
@@ -1696,7 +1148,6 @@ def test_opening_targets_retire_only_on_explicit_evidence_and_keep_missing_sibli
     known = merge_openings(known, [{**base, 'wid': 'b', 'reason': 'title_not_selected'}], start)
     assert not opening_windows(list(known.values()))
     assert not merge_openings(known, [], start + 302)
-
 
 def test_check_reuses_persisted_cas_cookies_without_a_second_sms(tmp_path):
     from seu_reserve.state import TRUST_COOKIES_FILE, load_trust_cookies
@@ -1770,7 +1221,7 @@ def test_check_reuses_persisted_cas_cookies_without_a_second_sms(tmp_path):
 
     settings = Settings(state_dir=tmp_path, trust_device=True)
     first = TrustedCampusSchool()
-    assert execute(first, tmp_path, settings=settings, check_only=True) == 0
+    assert execute(first, tmp_path, settings=settings) == 130
     assert first.verify_tgt_calls == 0
     assert cas_login_payloads(first)
     stored = load_trust_cookies(tmp_path, account='test-user')
@@ -1780,7 +1231,7 @@ def test_check_reuses_persisted_cas_cookies_without_a_second_sms(tmp_path):
     assert (tmp_path / TRUST_COOKIES_FILE).exists()
 
     second = TrustedCampusSchool()
-    assert execute(second, tmp_path, settings=settings, check_only=True) == 0
+    assert execute(second, tmp_path, settings=settings) == 130
     assert second.verify_tgt_calls == 1
     assert cas_login_payloads(second) == []
     verify = [kwargs['json'] for method, url, kwargs in second.requests
@@ -1788,7 +1239,147 @@ def test_check_reuses_persisted_cas_cookies_without_a_second_sms(tmp_path):
     assert verify == [{'service': TrustedCampusSchool.service, 'loginType': 'account'}]
 
     third = TrustedCampusSchool()
-    assert execute(third, tmp_path, settings=Settings(state_dir=tmp_path, trust_device=False),
-                   check_only=True) == 0
+    assert execute(third, tmp_path, settings=Settings(state_dir=tmp_path, trust_device=False)) == 130
     assert third.verify_tgt_calls == 0
     assert cas_login_payloads(third)
+
+def test_violation_restricted_receipt_stops_task_strips_html_and_mails_once(tmp_path, monkeypatch):
+    messages = []
+
+    class SMTP:
+        def __init__(self, host, port, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def login(self, username, password):
+            pass
+
+        def send_message(self, message):
+            messages.append(message)
+
+    monkeypatch.setattr('smtplib.SMTP_SSL', SMTP)
+    school = School()
+    school.activities = [lecture('one'), lecture('two',
+        KSSJ='2030-01-02 10:00:00', JSSJ='2030-01-02 11:00:00')]
+    raw_msg = '您有违约记录，30天内无法进行线上预约。</br>注：以最近一次违约时间往后延30天。违约限制统计按照一学期统计！'
+    school.submit_replies = [{'code': -1, 'msg': raw_msg, 'datas': None}]
+    env = {'SEU_USERNAME': 'test-user', 'SEU_PASSWORD': 'test-password',
+           'SMTP_HOST': 'smtp.example.org', 'SMTP_PORT': '2465',
+           'MAIL_FROM': 'sender@example.org', 'MAIL_TO': 'receiver@example.org'}
+    assert run(Settings(state_dir=tmp_path), background_poller=False, session=school, environ=env,
+               recognize=lambda _: '1234', sleep=lambda _: None, clock=lambda: 1000) == 1
+    assert school.submitted == ['one']
+    saved = saved_task(tmp_path)
+    assert saved['health']['phase'] == 'failed'
+    assert saved['health']['last_error'] == 'violation_restricted'
+    assert set(saved['alerts']) == {'task_failed'}
+    submission = next(item for item in saved['run_log'] if item['kind'] == 'submission')
+    assert submission['outcome'] == 'violation_restricted'
+    assert '</br>' not in submission['message']
+    assert '30天内无法进行线上预约。 注：以最近一次违约时间往后延30天。' in submission['message']
+    assert saved['school_responses']['addReservation.do']['body']['msg'] == raw_msg
+    assert len(messages) == 1
+    assert '程序已停止' in messages[0]['Subject']
+    body = messages[0].get_content()
+    assert '违约' in body and '重新启动' in body and '账号：' in body
+
+def test_violation_restricted_does_not_refetch_captcha_in_managed_supply(tmp_path, monkeypatch):
+    from seu_reserve.client import Client
+
+    class SessionSchool(requests.Session):
+        def __init__(self):
+            super().__init__()
+            self.inner = School()
+            self.inner.activities = [lecture('one')]
+            self.inner.submit_replies = [{
+                'code': -1,
+                'msg': '您有违约记录，30天内无法进行线上预约。</br>注：以最近一次违约时间往后延30天。',
+                'datas': None,
+            }]
+
+        def request(self, method, url, **kwargs):
+            return self.inner.request(method, url, **kwargs)
+
+    school = SessionSchool()
+
+    def clone(client):
+        cloned = Client(school, client.environ, client.prompt, client.notify,
+                        diagnostic=client.diagnostic)
+        cloned.request_role = 'background'
+        return cloned
+
+    monkeypatch.setattr(Client, 'clone_readonly', clone)
+    assert execute(school, tmp_path, background_poller=True,
+                   clock=lambda: moment('2026-10-18 12:00:00').timestamp(),
+                   sleep=lambda _: None) == 1
+    assert school.inner.submitted == ['one']
+    vcode_calls = [url for _, url, _ in school.inner.requests if urlsplit(url).path.endswith('vcode.do')]
+    assert len(vcode_calls) == 1
+
+def test_rate_limited_receipt_classifies_without_backoff_and_retries_next_round(tmp_path):
+    school = School()
+    school.activities = [native_activity()]
+    school.submit_replies = [{'code': -1, 'msg': '请求过于频繁，请稍后重试', 'datas': None}]
+    waits = []
+
+    def step(seconds):
+        waits.append(seconds)
+        if len(school.submitted) >= 2:
+            raise KeyboardInterrupt
+
+    assert execute(school, tmp_path, sleep=step, stop=lambda: False) == 130
+    assert school.submitted == ['one', 'one']
+    assert len(waits) == 2 and 0 <= waits[0] <= 0.10
+    saved = saved_task(tmp_path)
+    outcomes = [entry['outcome'] for entry in saved['run_log'] if entry['kind'] == 'submission']
+    assert outcomes == ['rate_limited', 'success']
+    replies = [row for row in diagnostics_rows(tmp_path) if row['event'] == 'submission_reply']
+    assert [row['outcome'] for row in replies] == ['rate_limited', 'success']
+
+def test_public_message_strips_html_without_breaking_redaction(tmp_path):
+    school = School()
+    school.activities = [lecture('one')]
+    school.submit_replies = [{'code': -1, 'msg': '提示</br>SECRET_PASS <b>请勿重试</b>'}]
+    assert execute(school, tmp_path, environ={'SEU_USERNAME': 'test-user',
+                                              'SEU_PASSWORD': 'SECRET_PASS'}) == 130
+    saved = saved_task(tmp_path)
+    entry = next(item for item in saved['run_log'] if item['kind'] == 'submission')
+    assert entry['message'] == '提示 [已脱敏] 请勿重试'
+    assert 'SECRET_PASS' not in json.dumps(saved, ensure_ascii=False)
+
+def test_non_ascii_ocr_from_recognizer_is_retried_without_submitting(tmp_path):
+    school = School()
+    school.activities = [lecture()]
+    assert execute(school, tmp_path, recognize=lambda _: '中文验证码') == 130
+    assert school.submitted == []
+    saved = json.loads((tmp_path / 'task.json').read_text())
+    assert 'cooldowns' not in saved and not saved.get('retry_at')
+
+def test_conflicting_duplicate_candidates_skip_only_that_activity(tmp_path, capsys):
+    school = School()
+    school.activities = [lecture(), lecture(HDMC='different title')]
+    assert execute(school, tmp_path) == 130
+    assert not school.submitted
+    assert 'activity_schema_unknown' not in capsys.readouterr().out
+
+def test_identical_duplicate_candidates_submit_once(tmp_path):
+    school = School()
+    school.activities = [lecture(), lecture()]
+    assert execute(school, tmp_path) == 130
+    assert school.submitted == ['one']
+
+@pytest.mark.parametrize('changes', [
+    {'JZXL_DISPLAY': '不允许的类别', 'FBZT': '-1'},
+    {'JZMC': '【线上】系统测试'},
+])
+def test_filtered_duplicate_cannot_hide_contradictory_record(tmp_path, capsys, changes):
+    school = School()
+    school.activities = [activity(), activity(**changes)]
+    assert execute(school, tmp_path, clock=lambda: OPEN) == 130
+    assert not school.submitted
+    assert 'activity_schema_unknown' not in capsys.readouterr().out

@@ -57,6 +57,7 @@ const runKindClasses = { task: 'task', auth: 'auth', request_error: 'error', not
 const outcomeLabels = {
   success: '成功', ok: '成功', accepted: '学校已接受', started: '已启动', sent: '已发送',
   reported_success: '学校确认成功', submitted: '已提交', rejected: '未成功',
+  violation_restricted: '违约禁约', rate_limited: '请求频繁',
   captcha_wrong: '验证码错误', not_started: '尚未开始', failed: '失败',
   request_not_sent: '请求未发出', not_sent: '请求未发出',
 };
@@ -65,6 +66,8 @@ const errors = {
   login_rejected: '管理员账号或密码错误。',
   login_rate_limited: '登录尝试过于频繁，请稍后再试。',
   authentication_required: '登录已失效，请重新登录。',
+  local_token_required: '本机模式已开启保护，请通过终端打印的启动链接访问。',
+  host_rejected: '请求主机名不受信任，请通过本机地址访问。',
   csrf_rejected: '登录状态已变化，请刷新页面后重试。',
   account_exists: '这个账号已添加。',
   account_not_found: '账号已被删除，请选择其他账号。',
@@ -73,23 +76,28 @@ const errors = {
   account_identity_immutable: '一卡通号不可修改。',
   account_deleting: '账号正在清理，请重试删除。',
   reservation_protected: '仍有待确认预约或时间占位，请先启动账号完成核对。',
-  configuration_conflict: '配置已被其他管理员修改，请重新加载后保存；你的输入仍保留。',
+  configuration_conflict: '配置已被修改，请重新加载后再保存；你的输入仍保留。',
   mail_configuration_invalid: '公共发信配置无效，请检查服务器配置，或清空此账号收信邮箱。',
   mail_disabled: '填写收信邮箱后才能发送测试邮件。',
   challenge_expired: '认证提示已更新，请使用当前提示。',
   invalid_answer: '请输入六位数字验证码。',
   invalid_request: '填写内容有误，请检查必填项、邮箱和类别。',
+  invalid_port: '端口号必须在 1 到 65535 之间。',
+  invalid_vpn_ip: '备用网关 IP 格式不正确。',
+  unknown_configuration_key: '配置文件包含未知字段，请检查 config.json。',
+  local_mode_requires_loopback: '本机模式只允许绑定环回地址。',
   password_required: '新增账号需要学校密码。',
   stop_timeout: '账号尚未停止，请稍后查看。',
-  configuration_or_state_invalid: '配置或本地状态异常，请检查服务器。',
+  configuration_or_state_invalid: '配置或本地状态异常，请检查数据目录。',
   restart_exhausted: '账号连续异常退出，请检查后手动启动。',
   authentication_rejected: '学校拒绝了账号或密码，请核对配置。',
+  violation_restricted: '学校提示当前账号因违约暂无法预约，任务已停止；请待限制解除后重新启动。',
   credentials_missing: '账号缺少学校密码，请编辑账号补充密码。',
   ocr_unavailable: '验证码识别不可用，请检查服务器依赖。',
   unexpected_origin: '请求来源被拒绝，请通过配置的地址访问管理台。',
   state_invalid: '本地状态来自旧版本，无法读取；请删除该账号旧数据后重新添加。',
   service_stopping: '服务正在停止，请稍后重试。',
-  state_in_use: '账号正由 CLI 运行，请先在原终端停止它。',
+  state_in_use: '账号正由其他进程占用，请先停止占用进程后再操作。',
 };
 
 let admin = null;
@@ -156,7 +164,7 @@ function attention(account) {
 }
 
 function phase(account) {
-  if (account.external_running) return 'CLI 正在运行';
+  if (account.external_running) return '其他进程占用中';
   if (account.stopping) return '正在停止';
   if (account.deleting) return '待完成删除';
   if (account.challenge) return '需要认证';
@@ -206,7 +214,7 @@ function scheduleToastHide() {
 }
 
 function toast(text) {
-  if ($('challenge-dialog')?.open || $('confirm-dialog')?.open) return;
+  if ($('challenge-dialog')?.open || $('confirm-dialog')?.open || $('settings-dialog')?.open) return;
   const box = $('toast');
   if (!isToastOpen()) {
     toastPriorFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -319,7 +327,8 @@ async function api(path, method = 'GET', data) {
   if (!response.ok) {
     // Account polling checks its request version before applying authentication failures.
     if (response.status === 401 && path !== 'login' && !(path === 'accounts' && method === 'GET')) {
-      showLogin(errors.authentication_required);
+      const code = typeof body?.detail === 'string' ? body.detail : 'authentication_required';
+      showLogin(errors[code] || errors.authentication_required, code);
     }
     const detail = typeof body?.detail === 'string' ? body.detail : '';
     const message = errors[detail] || (detail.startsWith('mail_')
@@ -532,7 +541,7 @@ function renderRuntime() {
 
   let hint = '';
   if (account?.status === 'invalid') hint = '本地状态无法读取；请按升级说明清理该账号旧数据后重新添加，学校已有预约不会取消。';
-  else if (account?.external_running) hint = '外部 CLI 正在运行此账号，网页不能启动、停止或删除。';
+  else if (account?.external_running) hint = '该账号状态正被其他进程占用，网页暂不能启动、停止或删除。';
   else if (account?.stopping) hint = '正在停止账号，请稍候。';
   else if (account?.deleting) hint = '账号正在清理，请稍候。';
   else if (account?.error === 'restarting') hint = '账号意外退出，将在数秒后自动重启。';
@@ -919,7 +928,7 @@ function syncChallenge() {
     if (dialog.open) closeChallengeDialog();
     return;
   }
-  if ($('confirm-dialog').open) return;
+  if ($('confirm-dialog').open || $('settings-dialog').open) return;
   fillChallenge(account, challenge);
   if (!dialog.open) {
     dialog.showModal();
@@ -1066,6 +1075,7 @@ $('sms-code').addEventListener('input', event => {
 function resetWorkspace() {
   hideToast();
   if ($('challenge-dialog').open) closeChallengeDialog();
+  if ($('settings-dialog').open) $('settings-dialog').close();
   if ($('confirm-dialog').open) $('confirm-dialog').close('no');
   records = [];
   for (const { button } of accountCards.values()) button.remove();
@@ -1087,16 +1097,23 @@ function resetWorkspace() {
   $('responses-updated').textContent = '';
 }
 
-function showLogin(message = '') {
+function showLogin(message = '', code = '') {
   admin = null;
   clearTimeout(refreshTimer);
   refreshVersion++;
   resetWorkspace();
-  document.title = `登录 · ${APP_TITLE}`;
+  const localGate = code === 'local_token_required' || code === 'host_rejected';
+  document.title = localGate ? APP_TITLE : `登录 · ${APP_TITLE}`;
   $('dashboard').hidden = true;
   $('user-tools').hidden = true;
   $('login-view').hidden = false;
-  $('login-error').textContent = message;
+  $('login-title').textContent = localGate ? '请从启动链接访问控制台' : '登录控制台';
+  $('login-subtitle').hidden = localGate;
+  $('local-auth-hint').hidden = !localGate;
+  if (localGate) $('local-auth-hint').textContent = message || errors.local_token_required;
+  $('login-form').hidden = localGate;
+  $('login-note').hidden = localGate;
+  $('login-error').textContent = localGate ? '' : message;
   $('login-form').elements.password.value = '';
 }
 
@@ -1127,7 +1144,8 @@ async function refresh() {
   } catch (error) {
     if (version !== refreshVersion || !admin) return;
     if (error.status === 401) {
-      showLogin(errors.authentication_required);
+      const code = error.code || 'authentication_required';
+      showLogin(errors[code] || errors.authentication_required, code);
       return;
     }
     $('connection-status').textContent = '连接暂时中断，正在重试';
@@ -1147,7 +1165,14 @@ document.addEventListener('visibilitychange', () => {
 
 async function enter(session) {
   admin = session;
+  const isLocal = session.mode === 'local';
   $('admin-name').textContent = session.username;
+  $('admin-identity').hidden = isLocal;
+  $('logout-button').hidden = isLocal;
+  $('user-tools').classList.toggle('local-mode', isLocal);
+  $('list-note').textContent = isLocal
+    ? '关闭网页后，预约任务仍随终端进程继续运行。'
+    : '关闭网页或退出登录后，预约任务继续运行。';
   const firstLoad = metadata === null;
   metadata = await api('meta');
   if (firstLoad) buildChoices();
@@ -1305,10 +1330,156 @@ window.addEventListener('beforeunload', event => {
   }
 });
 
+/* ---------- 系统设置（config.json） ---------- */
+
+const sourceLabels = { portable: '便携目录', home: '用户目录' };
+const modeLabels = { local: '本机模式', server: '服务器模式' };
+let settingsRevision = '';
+
+function clearSettingsInvalid() {
+  for (const el of $('settings-form').querySelectorAll('[aria-invalid]')) {
+    el.removeAttribute('aria-invalid');
+  }
+}
+
+function parsePortField(input) {
+  const raw = input.value.trim();
+  if (!/^[0-9]{1,5}$/.test(raw)) return null;
+  const value = Number.parseInt(raw, 10);
+  return value >= 1 && value <= 65535 ? value : null;
+}
+
+function populateSettings(data) {
+  settingsRevision = data.revision || '';
+  const portInfo = data.active_port && data.active_port !== data.port
+    ? `（当前实际监听 ${data.active_port}）`
+    : '';
+  $('settings-mode').textContent = `${modeLabels[data.mode] || data.mode} · ${data.host}:${data.port}${portInfo}`;
+  $('settings-data-dir').textContent = `${data.data_dir}（${sourceLabels[data.data_source] || data.data_source}）`;
+  const form = $('settings-form');
+  const hasPassword = Boolean(data.smtp?.has_password);
+  form.elements.port.value = String(data.port);
+  form.elements.vpn_ip.value = data.vpn_ip || '';
+  form.elements.smtp_username.value = data.smtp?.username || '';
+  form.elements.smtp_password.value = '';
+  form.elements.smtp_password.placeholder = hasPassword ? '已设置（留空保留原值）' : '未设置（留空不保存）';
+  form.elements.clear_password.checked = false;
+  $('settings-clear-password-row').hidden = !hasPassword;
+  form.elements.smtp_host.value = data.smtp?.host || '';
+  form.elements.smtp_port.value = String(data.smtp?.port ?? 465);
+  form.elements.mail_from.value = data.smtp?.mail_from || '';
+  $('settings-advanced').open = Boolean(
+    data.smtp?.host || data.smtp?.mail_from || (data.smtp?.port && data.smtp.port !== 465)
+  );
+  clearSettingsInvalid();
+  $('settings-error').textContent = '';
+  $('reload-settings').hidden = true;
+}
+
+async function openSettingsModal() {
+  try {
+    const data = await api('settings');
+    populateSettings(data);
+    $('settings-dialog').showModal();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+$('settings-button').addEventListener('click', openSettingsModal);
+if (!('commandForElement' in HTMLButtonElement.prototype)) {
+  for (const button of document.querySelectorAll('button[command="close"][commandfor]')) {
+    button.addEventListener('click', () => {
+      const dialog = $(button.getAttribute('commandfor') || '');
+      if (dialog?.open) dialog.close('');
+    });
+  }
+}
+$('settings-dialog').addEventListener('close', () => {
+  $('settings-dialog').returnValue = '';
+  $('settings-error').textContent = '';
+  clearSettingsInvalid();
+});
+$('settings-form').addEventListener('input', event => {
+  if (event.target instanceof HTMLElement && event.target.hasAttribute('aria-invalid')) {
+    event.target.removeAttribute('aria-invalid');
+    $('settings-error').textContent = '';
+  }
+});
+$('reload-settings').addEventListener('click', async () => {
+  try {
+    populateSettings(await api('settings'));
+  } catch (error) {
+    $('settings-error').textContent = error.message;
+  }
+});
+
+$('settings-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const saveButton = $('save-settings');
+  clearSettingsInvalid();
+  const port = parsePortField(form.elements.port);
+  if (port === null) {
+    $('settings-port').setAttribute('aria-invalid', 'true');
+    $('settings-error').textContent = errors.invalid_port;
+    $('settings-port').focus();
+    return;
+  }
+  const smtpPort = parsePortField(form.elements.smtp_port);
+  if (smtpPort === null) {
+    $('settings-advanced').open = true;
+    $('settings-smtp-port').setAttribute('aria-invalid', 'true');
+    $('settings-error').textContent = errors.invalid_port;
+    $('settings-smtp-port').focus();
+    return;
+  }
+  const payload = {
+    port,
+    vpn_ip: form.elements.vpn_ip.value.trim(),
+    smtp: {
+      host: form.elements.smtp_host.value.trim(),
+      port: smtpPort,
+      username: form.elements.smtp_username.value.trim(),
+      password: form.elements.smtp_password.value,
+      clear_password: form.elements.clear_password.checked,
+      mail_from: form.elements.mail_from.value.trim(),
+    },
+    revision: settingsRevision,
+  };
+  saveButton.disabled = true;
+  $('settings-error').textContent = '';
+  try {
+    const saved = await api('settings', 'PUT', payload);
+    populateSettings(saved);
+    $('settings-dialog').close('');
+    const parts = ['系统设置已保存到 config.json。'];
+    if (saved.restart_required) parts.push('端口变更将在重启程序后生效。');
+    if (Array.isArray(saved.restarted_accounts) && saved.restarted_accounts.length) {
+      parts.push(`已安全重启 ${saved.restarted_accounts.length} 个运行中账号。`);
+    }
+    toast(parts.join(''));
+  } catch (error) {
+    $('settings-error').textContent = error.message;
+    if (error.code === 'invalid_vpn_ip') {
+      $('settings-advanced').open = true;
+      $('settings-vpn-ip').setAttribute('aria-invalid', 'true');
+      $('settings-vpn-ip').focus();
+    }
+    $('reload-settings').hidden = error.code !== 'configuration_conflict';
+  } finally {
+    saveButton.disabled = false;
+  }
+});
+
 (async () => {
   try {
     await enter(await api('session'));
   } catch (error) {
-    showLogin(error.code === 'authentication_required' ? '' : error.message);
+    if (error.code === 'local_token_required' || error.code === 'host_rejected') {
+      showLogin(error.message, error.code);
+    } else {
+      showLogin(error.code === 'authentication_required' ? '' : error.message, error.code);
+    }
   }
 })();

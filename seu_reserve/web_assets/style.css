@@ -34,7 +34,6 @@
   --scroll-thumb-light: #7e7491;
   --scroll-track-light: #ede9f5;
   --backdrop-light: rgb(24 20 44 / .45);
-  --logo-plate-light: transparent;
 
   --page-dark: #110f18;
   --surface-dark: #1a1724;
@@ -62,7 +61,6 @@
   --scroll-thumb-dark: #8a80a6;
   --scroll-track-dark: #1a1724;
   --backdrop-dark: rgb(7 6 12 / .72);
-  --logo-plate-dark: #efe9fb;
 
   --page: var(--page-light);
   --surface: var(--surface-light);
@@ -90,7 +88,6 @@
   --scroll-thumb: var(--scroll-thumb-light);
   --scroll-track: var(--scroll-track-light);
   --backdrop: var(--backdrop-light);
-  --logo-plate: var(--logo-plate-light);
   --shadow-sticky: 0 1px 2px rgb(24 18 46 / .06), 0 8px 20px -6px rgb(24 18 46 / .10);
   --shadow-overlay: 0 4px 12px rgb(24 18 46 / .10), 0 18px 40px -8px rgb(24 18 46 / .20);
 
@@ -121,7 +118,6 @@
     --scroll-thumb: var(--scroll-thumb-dark);
     --scroll-track: var(--scroll-track-dark);
     --backdrop: var(--backdrop-dark);
-    --logo-plate: var(--logo-plate-dark);
     --shadow-sticky: 0 1px 2px rgb(0 0 0 / .35), 0 10px 24px -6px rgb(0 0 0 / .55);
     --shadow-overlay: 0 6px 16px rgb(0 0 0 / .45), 0 22px 48px -8px rgb(0 0 0 / .68);
   }
@@ -153,7 +149,6 @@
     --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
     --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
     --backdrop: light-dark(var(--backdrop-light), var(--backdrop-dark));
-    --logo-plate: light-dark(var(--logo-plate-light), var(--logo-plate-dark));
   }
 
   --row1-h: 480px;
@@ -190,8 +185,14 @@ button,a,input,summary{touch-action:manipulation}
 .sidebar-head{flex:none;display:flex;flex-direction:column;gap:8px;padding:0 2px 10px;border-bottom:1px solid var(--line)}
 .brand{display:flex;align-items:center;gap:8px;min-width:0;text-decoration:none;font-size:.875rem;line-height:1.45;font-weight:650}
 .brand span{overflow-wrap:anywhere}
-.brand img{flex-shrink:0;object-fit:contain;background:var(--logo-plate);border-radius:7px;padding:2px}
+.brand-mark{display:flex;flex-shrink:0}
+.brand img{display:block;flex-shrink:0;object-fit:contain}
 .user-tools{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.user-tool-actions{display:flex;align-items:center;gap:6px;margin-inline-start:auto;flex-wrap:wrap}
+.user-tools.local-mode .user-tool-actions{flex:1;margin-inline-start:0}
+.settings-trigger{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:6px 11px;font-size:.8125rem}
+.user-tools.local-mode .settings-trigger{width:100%}
+.button-icon{width:1em;height:1em;flex-shrink:0}
 .admin-identity{display:flex;flex-direction:column;gap:1px;min-width:0}
 #admin-name{max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.8125rem;font-weight:650}
 .overview{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:.75rem;color:var(--muted)}
@@ -203,7 +204,11 @@ button,a,input,summary{touch-action:manipulation}
 .connection-status{font-size:.75rem;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
 .sidebar-accounts{flex:1;min-height:0;display:flex;flex-direction:column;gap:6px}
 .sidebar-label{padding:0 2px;font-size:.875rem}
-.list-note{flex:none;padding:2px 2px 0}
+.sidebar-footer{flex:none;display:flex;flex-direction:column;gap:4px;padding:2px 2px 0}
+.list-note{flex:none;padding:0}
+.repo-link{display:inline-flex;align-items:center;gap:6px;align-self:flex-start;padding:4px 6px;margin-left:-6px;border-radius:8px;font-size:.75rem;line-height:1.5;color:var(--muted);text-decoration:none;transition:background .15s,color .15s}
+.repo-link:hover{color:var(--accent-hover);background:var(--accent-soft);text-decoration:underline;text-underline-offset:.18em}
+.repo-icon{width:1em;height:1em;flex-shrink:0}
 
 .workspace{display:flex;flex-direction:column;gap:12px;min-width:0;min-height:0;height:auto;overflow:visible;padding:14px 16px 24px}
 
@@ -391,6 +396,31 @@ dialog::backdrop{background:var(--backdrop);overflow:hidden;overscroll-behavior:
 .challenge-dialog #send-sms{margin-bottom:13px}
 .challenge-dialog #challenge-form{margin-top:5px}
 .challenge-dialog .fine{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.settings-dialog{width:440px;max-width:calc(100vw - 40px);max-height:calc(100dvh - 40px);padding:24px;box-shadow:var(--shadow-overlay)}
+.settings-dialog[open]{display:flex;flex-direction:column}
+.settings-dialog .section-heading{margin-bottom:10px;align-items:center}
+.settings-meta{display:grid;gap:5px;margin:0 0 12px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--surface-subtle);font-size:.75rem;line-height:1.5}
+.settings-meta>div{display:grid;grid-template-columns:64px minmax(0,1fr);gap:8px}
+.settings-meta dt{color:var(--muted)}
+.settings-meta dd{margin:0;font-family:ui-monospace,"Cascadia Code",Consolas,monospace;overflow-wrap:anywhere}
+.settings-dialog form{display:flex;flex-direction:column;min-height:0;flex:1}
+.settings-body{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding-right:4px}
+.settings-clear-row{display:flex;align-items:center;gap:7px;margin-bottom:11px;min-height:30px}
+.settings-clear-row input{accent-color:var(--accent);flex-shrink:0;width:16px;height:16px;margin:0;cursor:pointer}
+.settings-clear-row label{margin:0;font-size:.8125rem;font-weight:400;cursor:pointer}
+.settings-advanced{margin:6px 0 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface-subtle)}
+.settings-advanced-summary{list-style:none;display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;font-size:.8125rem;font-weight:600;border-radius:8px;transition:background .15s}
+.settings-advanced-summary::-webkit-details-marker{display:none}
+.settings-advanced-summary::before{content:"";width:.42rem;height:.42rem;flex-shrink:0;border-inline-end:2px solid currentColor;border-block-end:2px solid currentColor;transform:rotate(-45deg);transition:transform .18s ease}
+.settings-advanced[open]>.settings-advanced-summary::before{transform:rotate(45deg)}
+.settings-advanced-summary:hover{background:var(--surface-muted)}
+.settings-advanced[open]>.settings-advanced-summary{border-bottom:1px solid var(--line);border-end-start-radius:0;border-end-end-radius:0}
+.settings-advanced-body{padding:12px 12px 2px}
+.settings-advanced::details-content{interpolate-size:allow-keywords;overflow:clip;contain:layout}
+.settings-advanced:not([open])::details-content{block-size:0}
+@media(prefers-reduced-motion:no-preference){
+  .settings-advanced::details-content{transition:block-size .22s ease,content-visibility .22s ease;transition-behavior:allow-discrete}
+}
 .icon-button{border-radius:8px;padding:5px 11px;font-size:.75rem;min-height:32px}
 #sms-code{font-family:ui-monospace,"Cascadia Code",Consolas,monospace;font-variant-numeric:tabular-nums;letter-spacing:.18em}
 #sms-code::placeholder{letter-spacing:normal;font-family:Inter,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
@@ -398,7 +428,8 @@ dialog::backdrop{background:var(--backdrop);overflow:hidden;overscroll-behavior:
 /* ---------- 登录 ---------- */
 .login-view{min-height:100svh;min-height:100dvh;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;padding:30px 20px}
 .login-card{width:420px;max-width:100%;padding:32px 34px;text-align:center}
-.login-logo{object-fit:contain;margin-bottom:12px;background:var(--logo-plate);border-radius:16px;padding:6px}
+.login-mark{display:inline-block;margin-bottom:12px}
+.login-logo{display:block;object-fit:contain}
 .login-card h1{font-size:1.6875rem;margin-bottom:10px}
 .login-card>.muted{font-size:.75rem}
 .login-card form{margin:24px 0 18px;text-align:left}
@@ -407,7 +438,7 @@ dialog::backdrop{background:var(--backdrop);overflow:hidden;overscroll-behavior:
 /* ---------- 响应式 ---------- */
 @media(pointer:coarse){
   input:not([type=checkbox]){font-size:max(1rem,1em)}
-  .account-actions button,.form-footer .primary,.form-footer .secondary,.quiet,.icon-button,.challenge-note .secondary,.checkbox-grid .check-item,.response-summary,.toast-close{min-height:44px}
+  .account-actions button,.form-footer .primary,.form-footer .secondary,.quiet,.icon-button,.settings-trigger,.settings-advanced-summary,.settings-clear-row,.challenge-note .secondary,.checkbox-grid .check-item,.response-summary,.toast-close,.repo-link{min-height:44px}
 }
 @media(max-height:720px){
   .status-bar{position:static;top:auto;box-shadow:none}
@@ -435,7 +466,7 @@ dialog::backdrop{background:var(--backdrop);overflow:hidden;overscroll-behavior:
   .account-grid{flex:none;flex-direction:row;overflow-x:auto;overflow-y:hidden;gap:8px;scroll-snap-type:x proximity}
   .account-card{flex:0 0 186px;scroll-snap-align:start}
   .add-card{flex:0 0 150px}
-  .list-note{padding:6px 2px 2px}
+  .sidebar-footer{padding:6px 2px 2px}
   .workspace{height:auto;overflow:visible;padding:12px 14px 22px;gap:11px}
   .status-bar{position:static;top:auto;box-shadow:none;flex-direction:column;align-items:stretch;gap:10px;padding:13px 15px}
   .status-side{align-items:stretch;max-width:none;width:100%}
@@ -465,7 +496,7 @@ dialog::backdrop{background:var(--backdrop);overflow:hidden;overscroll-behavior:
   .activity-meta{grid-template-columns:54px minmax(0,1fr);gap:7px}
   .login-card{padding:28px 24px}
   .login-view{padding:20px 16px 40px}
-  .confirm-dialog,.challenge-dialog{padding:22px}
+  .confirm-dialog,.challenge-dialog,.settings-dialog{padding:22px}
 }
 @media(max-width:480px){
   .account-card{flex-basis:158px}

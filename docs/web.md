@@ -2,23 +2,35 @@
 
 [文档导航](README.md) · [README](../README.md) · [配置与排错](usage.md) · [业务规则](requirements.md)
 
-前半部分讲日常账号操作，后半部分讲长期运行、升级和备份。管理台使用明文 HTTP，只放在可信局域网或 VPN 内；管理员登录不能替代传输加密。
+前半部分讲日常账号操作，后半部分讲长期运行、升级和备份。程序支持**本机模式**（默认：仅监听 `127.0.0.1`、通过终端随机启动链接免管理员登录）与**服务器模式**（用于可信局域网或 VPN、明文 HTTP + 强制管理员登录）；管理员登录不能替代传输加密。
 
 ## 配置与启动
 
-先按 [README](../README.md#安装与启动)安装依赖、创建 `.env` 并设置 `SEU_WEB_ADMINS`。启动命令：
+先按 [README](../README.md#安装与启动)安装。独立安装版直接运行 `seu-reserve`，源码目录运行使用 `uv run --locked seu-reserve`：
 
 ```bash
-uv run --locked seu-reserve-web
-# 指定其他配置文件时：
-# uv run --locked seu-reserve-web --config /绝对路径/.env
+seu-reserve
+# 源码运行：
+# uv run --locked seu-reserve
+# 本机模式可选自动拉起默认浏览器：
+# seu-reserve --open
 ```
 
-本机打开 [http://127.0.0.1:8080](http://127.0.0.1:8080)，服务器使用可信网络内可访问的实际 IP。默认 `0.0.0.0:8080` 是监听设置，不是浏览器访问地址；不要将管理台端口直接暴露到公网。
+- **本机模式（默认）**：首次启动在数据目录自动创建 `config.json`，终端输出数据目录路径和带一次性令牌的启动链接（例如 `http://127.0.0.1:8080/?token=...`）；如果默认 `8080` 端口被占用，会自动顺延使用空闲端口。点击启动链接即完成本地浏览器会话建立并直进主界面。
+- **服务器模式**：在数据目录下的 `config.json` 中设置 `"mode": "server"`、`"host": "0.0.0.0"`（或具体内网 IP）以及非空 `"admins"`，随后运行 `uv run --locked seu-reserve` 即可。`0.0.0.0:8080` 是监听设置，不是浏览器访问地址；不要将管理台端口直接暴露到公网。
 
-管理员账号与学校账号不同。所有管理员共用同一组学校账号；增删管理员或改管理员密码后要重启服务。登录会话固定十二小时，退出登录不停止预约。
+管理员账号与学校账号不同。服务器模式下所有管理员共用同一组学校账号；增删管理员或改管理员密码后要重启服务，登录会话固定十二小时，退出登录不停止预约。
 
-如需在配置中保存管理员密码哈希，可运行 `uv run --locked seu-reserve-web --hash-password` 在本机交互生成。把输出填入 `SEU_WEB_ADMINS` 中对应管理员的密码字段。
+如需在 `config.json` 中保存管理员密码哈希，可运行 `uv run --locked seu-reserve --hash-password` 在本机交互生成，将输出填入 `admins` 中对应管理员的密码字段。
+
+### 数据目录选址
+
+所有持久数据（`config.json`、`accounts.sqlite3`、`manager.lock`、`accounts/`）统一存放在同一个**数据目录**，按以下两级优先级自动选址（两级均不可用或不可写时直接报错停止，不回落系统标准目录）：
+
+1. **便携目录**：程序旁存在可写的 `data/` 目录（GitHub Releases 便携压缩包自带空 `data/` 目录；源码运行时若仓库根目录建有 `data/` 亦命中此级）。
+2. **用户目录**：`~/.seu-reserve`（Scoop、Homebrew、一键安装脚本以及源码未建 `data/` 时统一使用此级，与程序目录分离）。
+
+本版本**不兼容旧 `.env` 文件与旧 `state/` 目录**，也不再提供 `--config` 或目录覆盖参数。
 
 ## 账号操作
 
@@ -26,7 +38,7 @@ uv run --locked seu-reserve-web
 
 1. **添加账号**：登录管理台后点击新增学校账号，填写显示名称、一卡通号和学校密码。
 2. **设置筛选条件**：勾选想约的讲座类别、是否允许线上／线下，以及允许的线下校区。**没有选择校区就不会预约线下场次。**
-3. **按需设置邮箱**：需要邮件提醒时填收信邮箱，留空则不发邮件（发信还需管理员在 `.env` 配好公共 SMTP，见[邮件配置](usage.md#邮件配置)）。
+3. **按需设置邮箱**：需要邮件提醒时填收信邮箱，留空则不发邮件（发信还需在左侧栏“系统设置”或 `config.json` 配好公共 SMTP，见[邮件配置](usage.md#邮件配置)）。
 4. **保存并启动**：先点“保存”，再点“启动预约”（保存新账号不会自动启动）。
 5. **完成短信认证并确认就绪**：如果弹出短信认证框，点击“发送／重发短信”，填入六位验证码提交；成功后弹框自动关闭（其他账号不受影响）。看到“运行记录”能正常查出活动，就说明已经挂机就绪。
 
@@ -34,7 +46,7 @@ uv run --locked seu-reserve-web
 
 管理台是单页布局，切换账号时所有区域一起刷新。
 
-- **账号侧栏**：固定在左侧，顶部显示管理员、连接状态和运行中／待关注数量。下方账号卡片保持内容高度并在侧栏内滚动，选中账号有紫色高亮底色和勾选标记。
+- **账号侧栏**：固定在左侧，顶部显示随浅色／深色外观切换的品牌标识、工具栏（含“系统设置”入口，服务器模式另显示管理员与退出登录）、连接状态和运行中／待关注数量，底部提供项目 GitHub 仓库入口。下方账号卡片保持内容高度并在侧栏内滚动，选中账号有紫色高亮底色和勾选标记。
 - **账号状态栏**：位于右侧主区顶部，显示选中账号的进度、最近查询、下次检查、候选数、邮件状态和启动／停止等操作，以及“需要认证”提示。
 - **主区固定网格**：第一行配置区域｜运行记录区域，第二行活动区域｜我的活动区域，第三行接口响应区域（通栏）。每个区域使用较大的固定高度并内部滚动，不因内容多少撑高；页面整体也可滚动，以便显示更多内容。
 - **接口响应区域**：独立展示四个学校接口各自最近一笔完整响应。展开后每两秒刷新不会关闭，会更新正文并尽量保留滚动位置，同时显示“已更新 HH:MM:SS”。
@@ -49,13 +61,14 @@ uv run --locked seu-reserve-web
 | 关闭网页／退出登录 | 预约仍会继续；要停止请点“停止” |
 | 修改运行中的账号 | 保存时会安全停止并重启该账号，保留任务和正常预约记录。学校账号身份不能修改；编辑时密码留空表示保留原密码 |
 | 配置保存冲突 | 其他管理员已先保存；点击重新加载配置，再编辑 |
-| 收信邮箱 | 填写后开启重要告警和每次成功通知；公共发信配置无效会阻止该账号启动 |
+| 收信邮箱 | 填写后开启重要告警和每次成功通知；公共发信配置无效会阻止该账号启动，可在左侧栏“系统设置”里修改 SMTP |
+| 系统设置 | 点击左侧栏“系统设置”查看运行模式与数据目录，并修改端口、备用网关 IP 与公共 SMTP；保存时检测 `config.json` 外部修改冲突 |
 | 当前预约／参考进度 | 合并最近同步的学校结果和成功回执确认的预约；学校侧手动变更后，可停止再启动该账号来同步 |
 | 提交结果 | `code=0` 且 `datas=1`（含对应字符串）才确认成功；其他回执会在运行记录显示脱敏 `msg` 并继续下一轮。如果是建连阶段还没发出去就失败，会保留原验证码直接复用；传输失败不会把上一次回执当作本次结果 |
 | 活动区域／我的活动区域 | 只读快照，随账号切换刷新；快照不新鲜时看运行记录和查询节奏 |
 | 删除账号 | 先停止任务再删除本地数据。**不会取消学校已有预约** |
 
-启动预约时，管理台先保存运行意图，再启动账号进程。管理服务重启后，会恢复原本希望继续运行的账号。账号进程意外退出时最多连续重启三次，每次间隔五秒；稳定运行十分钟后重置次数。明确凭据错误、请求被安全规则拦截、状态损坏或 OCR 不可用时，停止自动重启，等你处理。
+启动预约时，管理台先保存运行意图，再启动账号进程。管理服务重启后，会恢复原本希望继续运行的账号。账号进程意外退出时最多连续重启三次，每次间隔五秒；稳定运行十分钟后重置次数。明确凭据错误、违约禁约、请求被安全规则拦截、状态损坏或 OCR 不可用时，停止自动重启，等你处理。
 
 项目以十账号作为验收目标；单机可同时运行的账号数受带宽限制（见[带宽与账号数](#带宽与账号数)），长期稳定性与开抢成功率仍须实测。
 
@@ -63,11 +76,9 @@ uv run --locked seu-reserve-web
 
 后台请求、HEAD 保活与预热、统一十秒预算和认证恢复见[查询策略](thread-query-strategy.md)。重新认证后，新的我的活动就绪前会暂停新增预约，旧清单仍可展示。
 
-## CLI 与锁
+## 并发与文件锁
 
-网页账号可以使用 CLI，示例见[入口与恢复](usage.md#入口与恢复)。CLI 不需要管理员登录，认证在终端提示、Ctrl+C 也在原终端停止；管理台的短信弹框不影响 CLI 进程。
-
-同一数据根只允许一个管理服务，同一账号状态只允许一个写入进程。外部 CLI 正占用账号时，网页的启动、保存、停止和删除会返回 `state_in_use`；应先回到原终端停止，勿删锁文件。不同机器或数据目录之间无法协调，请避免同号重复运行。
+同一数据目录只允许一个管理服务（`manager.lock`），同一账号状态只允许一个写入进程（`task.lock`）。如果有其他进程占用了某个账号的状态锁，网页的启动、保存、停止和删除会返回 `state_in_use`；应先停止占用进程，勿删锁文件。不同机器或数据目录之间无法协调，请避免同号重复运行。
 
 ## 带宽与账号数
 
@@ -86,7 +97,7 @@ uv run --locked seu-reserve-web
 
 适用于 Linux。先手动启动，确认网页能登录、学校账号能运行，再按 Ctrl+C 停止前台服务。
 
-开抢前在运行管理服务的机器上检查 NTP 同步和实际时钟偏差。浏览器可以在另一台机器上打开，预热排程、预约截止和 T+90 毫秒兜底均以运行服务的机器为准；开放判断另参考学校返回时间与标记，见[预约查询策略](thread-query-strategy.md#预约结果怎么判断)。
+开抢前在运行管理服务的机器上检查 NTP 同步和实际时钟偏差。浏览器可以在另一台机器上打开，预热排程、预约截止和 T+50 毫秒兜底均以运行服务的机器为准；开放判断另参考学校返回时间与标记，见[预约查询策略](thread-query-strategy.md#预约结果怎么判断)。
 
 下面的命令在**项目根目录**执行。使用已有普通用户，该用户应能运行 uv 并写入数据目录；示例要求项目路径和 uv 路径不含空格，有空格时需按 systemd 规则引用。
 
@@ -94,7 +105,7 @@ uv run --locked seu-reserve-web
 task_project_dir="$(pwd -P)"
 task_uv_path="$(command -v uv)"
 task_service_user="$(id -un)"
-cat > /tmp/seu-reserve-web.service <<EOF
+cat > /tmp/seu-reserve.service <<EOF
 [Unit]
 Description=SEU lecture HTTP console
 After=network-online.target
@@ -106,7 +117,7 @@ StartLimitBurst=3
 Type=simple
 User=${task_service_user}
 WorkingDirectory=${task_project_dir}
-ExecStart=${task_uv_path} run --locked seu-reserve-web --config ${task_project_dir}/.env
+ExecStart=${task_uv_path} run --locked seu-reserve
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=5
@@ -117,59 +128,59 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
-sudo install -m 644 /tmp/seu-reserve-web.service /etc/systemd/system/seu-reserve-web.service
+sudo install -m 644 /tmp/seu-reserve.service /etc/systemd/system/seu-reserve.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now seu-reserve-web.service
-sudo systemctl status seu-reserve-web.service
+sudo systemctl enable --now seu-reserve.service
+sudo systemctl status seu-reserve.service
 ```
 
-`KillMode=mixed` 会先让管理服务通知各账号退出，超时后再由 systemd 清理整个进程组。不要同时运行旧单账号服务和这套服务。
+`KillMode=mixed` 会先让管理服务通知各账号退出，超时后再由 systemd 清理整个进程组。服务器部署前先在数据目录（便携 `data/` 目录或 `~/.seu-reserve`）的 `config.json` 中设置 `"mode": "server"`、`"host": "0.0.0.0"` 与 `"admins"`；不要同时运行旧版 `seu-reserve-web` 服务和这套服务。
 
 常用维护命令：
 
 ```bash
-sudo systemctl status seu-reserve-web.service
-sudo journalctl -u seu-reserve-web.service -n 100
-sudo systemctl stop seu-reserve-web.service
-sudo systemctl start seu-reserve-web.service
+sudo systemctl status seu-reserve.service
+sudo journalctl -u seu-reserve.service -n 100
+sudo systemctl stop seu-reserve.service
+sudo systemctl start seu-reserve.service
 ```
 
-启动失败时先查管理员配置、端口和数据目录；分享日志前检查是否含个人信息。
+启动失败时先查 `config.json` 中的管理员配置、端口和数据目录；分享日志前检查是否含个人信息。
 
 ## 本地数据与恢复
 
-管理台数据通常在 `state/`，也可通过 `SEU_DATA_DIR` 更改：
+所有配置与状态均存放在同一个[数据目录](#数据目录选址)下：
 
 | 内容 | 用途 |
 | --- | --- |
-| `.env` | 管理员、公共发信和路径配置，位于配置文件所在位置 |
-| `<数据根>/accounts.sqlite3` | 学校账号、明文学校密码、筛选和运行意图 |
-| `<数据根>/accounts/<id>/` | 各账号的任务状态、快照、运行记录、Cookie 和日志 |
-| `<数据根>/manager.lock` | 防止重复启动管理服务 |
+| `<数据目录>/config.json` | 运行模式、监听地址／端口、备用网关 IP、公共 SMTP 与服务器管理员配置 |
+| `<数据目录>/accounts.sqlite3` | 学校账号、明文学校密码、筛选和运行意图 |
+| `<数据目录>/accounts/<id>/` | 各账号的任务状态、快照、运行记录、Cookie 和日志 |
+| `<数据目录>/manager.lock` | 防止重复启动管理服务 |
 
 账号任务状态 `task.json` 为版本 3，包含活动快照、我的活动快照、运行记录和四接口最近响应；版本 3 与旧版本不兼容。
 
-**备份应包含 `.env` 和完整数据目录。** 只复制 `task.json` 不足以恢复全部账号配置，也不要复制后另开同号任务。程序不额外强制收紧文件权限，能读取这些文件的人可能取得学校凭据；不要提交到仓库或公开打包。
+**备份应包含完整数据目录（含 `config.json`）。** 只复制 `task.json` 不足以恢复全部账号配置，也不要复制后另开同号任务。程序不额外强制收紧文件权限，能读取这些文件的人可能取得学校凭据；不要提交到仓库或公开打包。
 
-需要从空状态重新部署时，先停服，把 `.env` 和完整数据目录备份到待清理目录之外。清空数据目录会丢失本地账号、筛选与收信设置、信任材料、任务记录和诊断日志。重新添加学校账号并完成认证后，可通过「我的活动」读取学校仍保存的预约。[脱敏实战档案](acceptance/server-opening-runs.md)
+需要从空状态重新部署时，先停服，把完整数据目录备份到待清理目录之外。清空数据目录会丢失 `config.json`、本地账号、筛选与收信设置、信任材料、任务记录和诊断日志。重新添加学校账号并完成认证后，可通过「我的活动」读取学校仍保存的预约。[脱敏实战档案](acceptance/opening-runs.md)
 
 ### 更新已有部署
 
 1. 停止管理服务。
-2. 备份 `.env` 和完整数据目录。
+2. 备份完整数据目录。
 3. 核对状态版本：**已是版本 3 时保留账号数据正常更新。** 仅从不兼容旧格式升级时，由操作者在备份后处理旧账号数据并重新添加；程序不迁移或自动清库，旧格式会报 `state_invalid`。若旧状态的最近邮件事件是被移除的旧类型（目标达成、日报、查询恢复、关键步骤恢复、预约待确认、短信发送失败），也会按不兼容旧状态处理，删除旧账号数据后重新添加即可。
-4. 更新代码，对照 [.env.example](../.env.example)调整配置，并检查[配置说明](usage.md#配置)。
+4. 更新代码，并对照[配置说明](usage.md#配置)检查 `config.json`（不再读取 `.env`）。
 5. 安装锁定依赖，再启动服务。
 6. 确认服务正在运行，登录管理台核对账号运行状态、运行记录、活动／我的活动快照和正常预约记录。
 
 对应命令如下，备份和更新代码需在停服期间完成：
 
 ```bash
-sudo systemctl stop seu-reserve-web.service
-# 此时备份 .env 和完整数据目录，再更新代码与配置
+sudo systemctl stop seu-reserve.service
+# 此时备份完整数据目录，再更新代码与 config.json
 uv sync --locked
-sudo systemctl start seu-reserve-web.service
-sudo systemctl is-active seu-reserve-web.service
+sudo systemctl start seu-reserve.service
+sudo systemctl is-active seu-reserve.service
 ```
 
 恢复时也先停服，再恢复完整备份并核对配置。若提示状态损坏或账号不符，保留原文件排查，不能通过删除任务来绕过。停止服务、恢复备份和删除本地账号，都不会替你取消学校预约。

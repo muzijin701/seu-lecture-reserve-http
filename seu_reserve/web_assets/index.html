@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>东南大学素养讲座预约控制台</title>
-  <link rel="icon" href="/assets/logo.png" type="image/png">
+  <link rel="icon" href="/assets/logo.png" type="image/png" sizes="256x256">
+  <link rel="icon" href="/assets/logo-dark.png" type="image/png" sizes="256x256" media="(prefers-color-scheme: dark)">
   <link rel="stylesheet" href="/assets/style.css">
   <script src="/assets/app.js" defer></script>
 </head>
@@ -13,9 +14,10 @@
   <main id="app">
     <div id="login-view" class="login-view">
       <div class="surface-card login-card">
-        <img class="login-logo" src="/assets/logo.png" width="88" height="88" alt="">
+        <picture class="login-mark"><source srcset="/assets/logo-dark.png" media="(prefers-color-scheme: dark)"><img class="login-logo" src="/assets/logo.png" width="88" height="88" alt=""></picture>
         <h1 id="login-title">登录控制台</h1>
-        <p class="muted">使用服务器配置中的管理员账号。</p>
+        <p id="login-subtitle" class="muted">使用服务器配置中的管理员账号。</p>
+        <p id="local-auth-hint" class="muted" hidden>本机模式已开启保护。请点击终端里打印的启动链接打开控制台。</p>
         <form id="login-form" aria-labelledby="login-title">
           <div class="field">
             <label for="login-username">管理员账号</label>
@@ -28,7 +30,7 @@
           <p id="login-error" class="error" role="alert"></p>
           <button class="primary full" type="submit">登录</button>
         </form>
-        <p class="fine">管理员登录与账号认证相互独立。</p>
+        <p id="login-note" class="fine">管理员登录与账号认证相互独立。</p>
       </div>
     </div>
 
@@ -37,10 +39,16 @@
       <aside class="sidebar" aria-label="账号侧栏">
         <section class="area account-area">
           <div class="sidebar-head">
-            <a class="brand" href="/" aria-label="东南大学素养讲座预约控制台"><img src="/assets/logo.png" width="34" height="34" alt=""><span>东南大学素养讲座预约控制台</span></a>
+            <a class="brand" href="/" aria-label="东南大学素养讲座预约控制台"><picture class="brand-mark"><source srcset="/assets/logo-dark.png" media="(prefers-color-scheme: dark)"><img src="/assets/logo.png" width="34" height="34" alt=""></picture><span>东南大学素养讲座预约控制台</span></a>
             <div id="user-tools" class="user-tools" hidden>
-              <div class="admin-identity"><span class="muted small">管理员</span><strong id="admin-name"></strong></div>
-              <button id="logout-button" class="quiet" type="button">退出登录</button>
+              <div id="admin-identity" class="admin-identity"><span class="muted small">管理员</span><strong id="admin-name"></strong></div>
+              <div class="user-tool-actions">
+                <button id="settings-button" class="secondary settings-trigger" type="button">
+                  <svg class="button-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4h8M13 4h1M10 2.5v3M2 8h2M7 8h7M4 6.5v3M2 12h6M11 12h3M8 10.5v3"/></svg>
+                  <span>系统设置</span>
+                </button>
+                <button id="logout-button" class="quiet" type="button">退出登录</button>
+              </div>
             </div>
             <div class="overview"><span><i class="dot" aria-hidden="true"></i><b id="running-count">0</b> 运行中</span><span><i class="dot amber" aria-hidden="true"></i><b id="attention-count">0</b> 待关注</span><span class="overview-total"><b id="total-count">0</b> 个账号</span></div>
             <p id="connection-status" class="connection-status">正在读取状态…</p>
@@ -55,7 +63,13 @@
             </div>
           </div>
         </section>
-        <p class="fine list-note">关闭网页或退出登录后，预约任务继续运行。</p>
+        <div class="sidebar-footer">
+          <p id="list-note" class="fine list-note">关闭网页或退出登录后，预约任务继续运行。</p>
+          <a class="repo-link" href="https://github.com/MuZiJin701/seu-lecture-reserve-http" target="_blank" rel="noopener noreferrer">
+            <svg class="repo-icon" viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+            <span>GitHub 项目仓库</span>
+          </a>
+        </div>
       </aside>
 
       <div class="workspace">
@@ -207,6 +221,66 @@
       <button class="primary full" type="submit" id="answer-button">验证并继续</button>
     </form>
     <p class="fine">可暂时关闭弹框。账号区域会保留“需要认证”提示，切回该账号时会再次弹出。</p>
+  </dialog>
+
+  <dialog id="settings-dialog" class="surface-card settings-dialog" closedby="any" aria-labelledby="settings-title">
+    <div class="section-heading">
+      <h2 id="settings-title">系统设置</h2>
+      <button id="settings-close" class="quiet icon-button" type="button" command="close" commandfor="settings-dialog" aria-label="关闭系统设置">关闭</button>
+    </div>
+    <dl class="settings-meta">
+      <div><dt>运行模式</dt><dd id="settings-mode">—</dd></div>
+      <div><dt>数据目录</dt><dd id="settings-data-dir">—</dd></div>
+    </dl>
+    <form id="settings-form" aria-labelledby="settings-title">
+      <div class="settings-body">
+        <div class="field">
+          <label for="settings-port">监听端口</label>
+          <input id="settings-port" name="port" type="text" inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" autocomplete="off" enterkeyhint="next" autofocus required aria-describedby="settings-port-hint settings-error">
+          <p id="settings-port-hint" class="field-hint">修改端口后需重启程序生效。</p>
+        </div>
+        <div class="field">
+          <label for="settings-smtp-username">发信邮箱 <span class="muted small">可选</span></label>
+          <input id="settings-smtp-username" name="smtp_username" type="email" inputmode="email" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="254" placeholder="留空关闭邮件通知" aria-describedby="settings-smtp-hint settings-error">
+          <p id="settings-smtp-hint" class="field-hint">QQ、163、126、Gmail 仅需填写邮箱和授权码。</p>
+        </div>
+        <div class="field">
+          <label for="settings-smtp-password">SMTP 授权码／密码</label>
+          <input id="settings-smtp-password" name="smtp_password" type="password" autocomplete="new-password" enterkeyhint="done" maxlength="1024" placeholder="留空保留原值" aria-describedby="settings-error">
+        </div>
+        <div id="settings-clear-password-row" class="check-item settings-clear-row" hidden>
+          <input type="checkbox" id="settings-clear-password" name="clear_password">
+          <label for="settings-clear-password">清空已保存授权码</label>
+        </div>
+        <details id="settings-advanced" class="settings-advanced">
+          <summary class="settings-advanced-summary">高级选项（自定义 SMTP 与备用网关）</summary>
+          <div class="settings-advanced-body">
+            <div class="field">
+              <label for="settings-smtp-host">SMTP 服务器 <span class="muted small">可选</span></label>
+              <input id="settings-smtp-host" name="smtp_host" maxlength="255" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" placeholder="QQ/163/126/Gmail 可留空" aria-describedby="settings-error">
+            </div>
+            <div class="field">
+              <label for="settings-smtp-port">SMTP 端口</label>
+              <input id="settings-smtp-port" name="smtp_port" type="text" inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" autocomplete="off" enterkeyhint="next" required aria-describedby="settings-error">
+            </div>
+            <div class="field">
+              <label for="settings-mail-from">发件人地址 <span class="muted small">可选</span></label>
+              <input id="settings-mail-from" name="mail_from" type="email" inputmode="email" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="254" placeholder="默认同发信邮箱" aria-describedby="settings-error">
+            </div>
+            <div class="field">
+              <label for="settings-vpn-ip">备用网关 IP <span class="muted small">可选</span></label>
+              <input id="settings-vpn-ip" name="vpn_ip" maxlength="64" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" placeholder="留空关闭" aria-describedby="settings-error">
+            </div>
+          </div>
+        </details>
+        <p class="fine">运行模式（mode）、监听地址（host）与管理员账号请直接编辑数据目录下的 config.json。</p>
+      </div>
+      <p id="settings-error" class="error" role="alert"></p>
+      <div class="form-footer">
+        <button id="reload-settings" class="quiet" type="button" hidden>重新加载设置</button>
+        <button id="save-settings" class="primary" type="submit">保存设置</button>
+      </div>
+    </form>
   </dialog>
 </body>
 </html>

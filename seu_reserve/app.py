@@ -25,8 +25,8 @@ from .model import (COFFEE_CATEGORY, GOAL_CATEGORIES, Lecture, Progress,
                     progress, reserved, test_notice)
 from .mail import MailWorker, Mailer, mail_failure_reason, mail_history
 from .poller import ActivityPoller, Snapshot
-from .runtime import EVENT_ATTEMPTS, CaptchaSupply, CaptchaWorker, LocalLogs, PreparedCaptcha, WorkSignal
-from .state import FINGERPRINT_FILE, Task, open_nofollow
+from .runtime import EVENT_ATTEMPTS, CaptchaSupply, CaptchaWorker, LocalLogs, PreparedCaptcha, WorkSignal, rotate_log
+from .state import FINGERPRINT_FILE, Task
 
 DEFAULT_CATEGORIES = GOAL_CATEGORIES + (COFFEE_CATEGORY,)
 QUERY_FAILURE_SECONDS = 5 * 60
@@ -65,8 +65,8 @@ HISTORY_LIST_REFRESH_AFTER = 0.5
 # health-save failure at most once a minute instead of on every scan.
 HEALTH_WARNING_INTERVAL = 60.0
 # Health snapshots are not recovery-critical: coalesce the many in-scan updates and flush once at
-# each wait boundary (and at shutdown) instead of fsyncing several times per second. --status can
-# lag the in-memory state by up to this interval; errors are still written immediately.
+# each wait boundary (and at shutdown) instead of fsyncing several times per second. The web
+# console can lag the in-memory state by up to this interval; errors are still written immediately.
 HEALTH_WRITE_INTERVAL = 1.0
 # Phase changes that an operator must see immediately (long blocking requests happen in these
 # phases, so the coalesced wait-boundary flush alone would hide them for seconds).
@@ -85,9 +85,8 @@ CAPTCHA_REFRESH_INTERVAL = 30.0
 CAPTCHA_PREFETCH_ATTEMPTS = EVENT_ATTEMPTS
 # Open the main session's connection once fast opening starts so submit can reuse it.
 MAIN_SESSION_WARM_TIMEOUT = REQUEST_TIMEOUT
-# Local diagnostics are append-only and never deleted: an oversized log is renamed once at startup
-# so old evidence stays on disk while the active file restarts empty.
-DIAGNOSTICS_MAX_BYTES = 8 * 1024 * 1024
+# Local diagnostics are append-only: an oversized file rotates into a single .prev backup at startup.
+DIAGNOSTICS_MAX_BYTES = 2 * 1024 * 1024
 # The same request failure can repeat every 0.1 s during an opening outage; one local line per
 # (reader, endpoint, reason, stage) per interval is enough for diagnosis. Suppressed repeats are
 # counted in the next emitted line.
@@ -528,40 +527,17 @@ def scan_delay(details: list[dict[str, Any]], now: float, elapsed: float,
 
 def _state_event(settings: Settings, event: str) -> None:
     print('event=' + event, flush=True)
-    try:
-        fd = open_nofollow(settings.state_dir / 'events.log', os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-        with os.fdopen(fd, 'a') as target:
-            target.write(f'{time.time():.0f} event={event}\n')
-    except OSError:
-        pass
 
 
 def rotate_diagnostics(directory: Path, limit: int = DIAGNOSTICS_MAX_BYTES) -> None:
-    """Rename an oversized local diagnostics log once at startup; old files are never deleted.
+    """Rotate an oversized local diagnostics log into ``diagnostics.jsonl.prev`` at startup."""
+    rotate_log(directory / 'diagnostics.jsonl', limit)
 
-    Diagnostics are append-only, so a long-running process can grow the file without bound. The
-    operator's cleanup becomes a per-start guarantee instead: the oversized file is renamed to
-    ``diagnostics-<stamp>.jsonl`` (numeric suffix on collision) and the next scan starts a new,
-    empty active file. Rotation only happens before the scan starts, so nothing appends to a file
-    while it moves, and a failed rename must never stop the scan.
-    """
-    active = directory / 'diagnostics.jsonl'
-    try:
-        # lstat keeps a symlink from being followed into a file outside the state directory.
-        if active.lstat().st_size <= limit:
-            return
-    except OSError:
-        return
-    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-    archived = directory / f'diagnostics-{stamp}.jsonl'
-    suffix = 1
-    while archived.exists():
-        archived = directory / f'diagnostics-{stamp}-{suffix}.jsonl'
-        suffix += 1
-    try:
-        active.rename(archived)
-    except OSError:
-        pass
+
+def load_recognizer() -> Callable[[bytes], str]:
+    """Load OCR before any opening window; a first-candidate import would spend opening seconds."""
+    import ddddocr
+    return ddddocr.DdddOcr(show_ad=False).classification
 
 
 def run(settings: Settings, *, session: Any = None,
@@ -569,7 +545,6 @@ def run(settings: Settings, *, session: Any = None,
         notify: Callable[[str], None] | None = None, sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
         recognize: Callable[[bytes], str] | None = None,
-        check_only: bool = False, new_task: bool = False,
         background_poller: bool = True,
         stop: Callable[[], bool] | None = None,
         checkpoint: Task | None = None,
@@ -668,7 +643,7 @@ def run(settings: Settings, *, session: Any = None,
                 http_status: int | None = None, outcome: str = '',
                 request_not_sent: bool = False) -> None:
         """Append one sanitized run-log entry for the console; never secrets or full bodies."""
-        if task is None or check_only:
+        if task is None:
             return
         entry: dict[str, Any] = dict(at=clock(), kind=kind, message=message[:1000])
         if endpoint:
@@ -702,8 +677,10 @@ def run(settings: Settings, *, session: Any = None,
             except Exception:
                 redacted = None
             if isinstance(redacted, dict) and isinstance(redacted.get('msg'), str):
-                return redacted['msg'][:1000]
-        return message
+                message = redacted['msg'][:1000]
+        cleaned = re.sub(r'<\s*/?\s*br\s*/?\s*>', ' ', message, flags=re.IGNORECASE)
+        cleaned = re.sub(r'<[^<>]+>', '', cleaned)
+        return re.sub(r'\s+', ' ', cleaned).strip()[:1000]
 
     def reader_failure(reader: str) -> Callable[[BaseException], None]:
         """``on_error`` sink for a reader thread: queue a summary, never touch task state."""
@@ -749,7 +726,6 @@ def run(settings: Settings, *, session: Any = None,
     mail_state_ready = False
     health_warning_at = 0.0
     final_phase = 'stopped'
-    stage = 'configuration'
     snapshot: dict[str, Any] = dict(phase='starting', last_query_at=0, last_error='none',
         last_error_at=0, last_error_active=False, failure_count=0, next_check_at=0,
         mail_status='disabled',
@@ -844,22 +820,16 @@ def run(settings: Settings, *, session: Any = None,
             task.data['health'] = dict(snapshot)
             health_dirty = True
     def record(event: str) -> None:
-        print(('' if check_only else f'{clock():.0f} ') + 'event=' + event, flush=True)
-        if check_only:
-            return
-        try:
-            local_logs.append('events.log', f'{clock():.0f} event={event}')
-        except OSError:
-            print('event=local_log_failed', flush=True)
+        print(f'{clock():.0f} event=' + event, flush=True)
     def diagnostic(event: str, **fields: Any) -> None:
         # Detailed history stays in the private state directory, never SMTP or stdout.
-        if check_only:
-            return
         if event == 'school_response':
             with school_response_lock:
                 school_responses[fields['endpoint']] = dict(
                     at=clock(), http_status=fields['http_status'], body=fields['response'],
                     body_complete=fields['body_complete'])
+            if fields.get('endpoint') != 'addReservation.do':
+                return
         if event == 'request_failed':
             # A persistent reader fault repeats the same safe fields every retry; keep one local
             # line per interval and report how many repeats were folded into the next line.
@@ -880,12 +850,11 @@ def run(settings: Settings, *, session: Any = None,
             local_logs.append('diagnostics.jsonl', line)
         except (OSError, ValueError):
             record('diagnostic_write_failed')
-    def load_recognizer() -> Callable[[bytes], str]:
+    def load_ocr() -> Callable[[bytes], str]:
         # Load the OCR model once before an opening: first use inside a submission path costs
         # roughly 1-2 s and is paid exactly at the worst moment.
         started = clock()
-        import ddddocr
-        engine = ddddocr.DdddOcr(show_ad=False).classification
+        engine = load_recognizer()
         diagnostic('ocr_ready', duration_seconds=max(0, clock() - started))
         return engine
     def flush_mail() -> None:
@@ -929,8 +898,6 @@ def run(settings: Settings, *, session: Any = None,
 
     def emit(event: str, *, details: str | None = None) -> None:
         record(event)
-        if check_only:
-            return
         if event == 'reservation_succeeded':
             # Success is not a deduplicated major alert: each confirmed reservation may notify.
             # Track completion without an urgent pre-send checkpoint so fast opening stays light.
@@ -953,7 +920,7 @@ def run(settings: Settings, *, session: Any = None,
             alerts[alert] = clock()
             task.save()
         if notify:
-            send_mail(event)
+            send_mail(event, details=details)
 
     def clear_alert(event: str) -> None:
         announced.discard(event)
@@ -1101,37 +1068,21 @@ def run(settings: Settings, *, session: Any = None,
         reader_events.put(dict(reader=reader, recovered=True))
 
     try:
-        if not check_only:
-            if notify is None and Mailer.configured(environ):
-                try:
-                    mailer = Mailer(environ)
-                    notify = mailer
-                except ValueError:
-                    print('event=mail_configuration_invalid', flush=True)
-                    print('邮件配置不完整或格式错误。QQ、163、126、Gmail 只需在 .env 中填写 SMTP_USERNAME（完整邮箱地址）'
-                          '和 SMTP_PASSWORD（授权码或应用专用密码）；其他邮箱需指定 SMTP_HOST。'
-                          '高级配置请检查 SMTP_PORT、MAIL_FROM、MAIL_TO。清空邮件配置可关闭通知。', flush=True)
-                    return 1
-            snapshot['mail_status'] = 'ready' if notify else 'disabled'
+        if notify is None and Mailer.configured(environ):
+            try:
+                mailer = Mailer(environ)
+                notify = mailer
+            except ValueError:
+                print('event=mail_configuration_invalid', flush=True)
+                print('邮件配置不完整或格式错误。QQ、163、126、Gmail 只需在系统设置或 config.json 中填写'
+                      '发信邮箱和授权码（应用专用密码）；其他邮箱需指定 SMTP 服务器地址。'
+                      '高级配置请检查端口、发件人及账号收信邮箱。清空邮件配置可关闭通知。', flush=True)
+                return 1
+        snapshot['mail_status'] = 'ready' if notify else 'disabled'
         client = Client(session or requests.Session(), environ, ask, emit,
                         trust_device=settings.trust_device,
                         fingerprint_dir=settings.state_dir,
                         diagnostic=diagnostic)
-        if check_only:
-            stage = 'authentication'
-            client.authenticate()
-            stage = 'my_activities'
-            mine = client.mine()
-            current = progress(mine, clock())
-            stage = 'activities'
-            _, selection_details = select_candidates(client.activities(), settings, current, mine, clock())
-            public_details = [{key: value for key, value in item.items() if key != 'wid'}
-                              for item in selection_details]
-            print('activity_details=' + json.dumps(public_details, ensure_ascii=False), flush=True)
-            stage = 'captcha'
-            client.captcha()
-            print('event=read_only_complete', flush=True)
-            return 0
         task = checkpoint if checkpoint is not None else Task(settings.state_dir, environ.get('SEU_USERNAME', ''))
         goal_reported = bool(task.data.get('goal_reported'))
         # One startup rotation, before the scan writes any diagnostic: never while running.
@@ -1152,8 +1103,6 @@ def run(settings: Settings, *, session: Any = None,
         mail_state_ready = True
         start_mail_worker()
         health(phase='starting')
-        if new_task and task.data['status'] != 'done':
-            raise ValueError('active_task_cannot_be_reset')
         record('task_started')
         log_run('task', '任务启动', outcome='started')
         checkpoint = task
@@ -1313,7 +1262,7 @@ def run(settings: Settings, *, session: Any = None,
         def sync_poller() -> None:
             """Keep one activity-list owner alive while authenticated."""
             nonlocal activity_poller, poller_client
-            if not background_poller or check_only or not authenticated:
+            if not background_poller or not authenticated:
                 stop_poller()
                 return
             if reader_draining('activities'):
@@ -1340,7 +1289,7 @@ def run(settings: Settings, *, session: Any = None,
         def sync_history_poller() -> None:
             """Keep one history owner alive while authenticated (login/T-9/receipt events)."""
             nonlocal history_poller, history_client, history_keepalive_delay
-            if not background_poller or check_only or not authenticated:
+            if not background_poller or not authenticated:
                 stop_history_poller()
                 return
             if reader_draining('history'):
@@ -1491,7 +1440,7 @@ def run(settings: Settings, *, session: Any = None,
             nonlocal recognize
             if recognizer is None:
                 if recognize is None:
-                    recognize = load_recognizer()
+                    recognize = load_ocr()
                 recognizer = recognize
             read_code = recognizer
             captcha_owner = owner if owner is not None else captcha_session()
@@ -1578,7 +1527,7 @@ def run(settings: Settings, *, session: Any = None,
                 try:
                     if recognizer is None:
                         try:
-                            recognizer = load_recognizer()
+                            recognizer = load_ocr()
                         except Exception:
                             raise RemoteError('ocr_failed') from None
                     result = captcha_fetch(CAPTCHA_PREFETCH_TIMEOUT, owner=owner, recognizer=recognizer)()
@@ -1900,7 +1849,7 @@ def run(settings: Settings, *, session: Any = None,
                     captcha_event('authentication')
                     if recognize is None and not managed_captcha:
                         try:
-                            recognize = load_recognizer()
+                            recognize = load_ocr()
                         except Exception as exc:
                             # Degrade to the lazy load at the first candidate; the run fails
                             # there only if OCR is genuinely unusable.
@@ -2069,6 +2018,7 @@ def run(settings: Settings, *, session: Any = None,
                                yyrs=lecture.taken, hdzrs=lecture.capacity, remaining=lecture.remaining,
                                precommit_save_seconds=max(0, submission_started - persist_started))
                     code_unsent = False
+                    stop_after_reply = False
                     try:
                         reply = client.submit(lecture.wid, code)
                     except RemoteError as exc:
@@ -2096,14 +2046,23 @@ def run(settings: Settings, *, session: Any = None,
                                    and type(reply.get('datas')) in (int, float, str)
                                    and reply['datas'] in (1, '1'))
                         message = public_message(reply, code)
-                        captcha_wrong = (isinstance(reply.get('msg'), str) and '验证码' in reply['msg']
-                            and any(word in reply['msg'] for word in
+                        raw_value = reply.get('msg')
+                        raw_msg = raw_value if isinstance(raw_value, str) else ''
+                        violation_restricted = ('违约' in raw_msg
+                            and any(word in raw_msg for word in ('无法', '不能', '禁止', '限制')))
+                        captcha_wrong = ('验证码' in raw_msg
+                            and any(word in raw_msg for word in
                                     ('错误', '不正确', '失效', '过期', '无效', '有误')))
-                        not_started = (isinstance(reply.get('msg'), str)
-                            and any(word in reply['msg'] for word in
-                                    ('未开始', '尚未开始', '未开放', '不在预约', '未到预约时间', '预约时间未到')))
-                        outcome = ('success' if success else 'captcha_wrong' if captcha_wrong
-                                   else 'not_started' if not_started else 'rejected')
+                        not_started = any(word in raw_msg for word in
+                                    ('未开始', '尚未开始', '未开放', '不在预约', '未到预约时间', '预约时间未到'))
+                        rate_limited = any(word in raw_msg for word in
+                                    ('过于频繁', '请求频繁', '操作频繁', '频率过高', '太频繁'))
+                        outcome = ('success' if success
+                                   else 'violation_restricted' if violation_restricted
+                                   else 'captcha_wrong' if captcha_wrong
+                                   else 'not_started' if not_started
+                                   else 'rate_limited' if rate_limited
+                                   else 'rejected')
                         log_run('submission', message or ('预约成功' if success else '学校未返回消息'),
                                 endpoint='addReservation.do', http_status=200, outcome=outcome)
                         if success:
@@ -2133,13 +2092,16 @@ def run(settings: Settings, *, session: Any = None,
                             known_openings = sorted(set(opening_windows(list(known_targets.values()))))[:128]
                             if not any(item.get('reason') == 'candidate' for item in known_targets.values()):
                                 candidates_seen = False
+                        elif violation_restricted:
+                            stop_after_reply = True
+                            raise RemoteError('violation_restricted')
                         elif captcha_wrong and captcha_source == 'prefetch':
                             diagnostic('captcha_prefetch_rejected', attempt=1)
                     finally:
                         if supply is not None:
                             if code_unsent:
                                 supply.release(result)
-                            else:
+                            elif not stop_after_reply:
                                 captcha_event('code_used')
                                 supply.used()
                         elif code_unsent and captcha_source == 'prefetch':
@@ -2185,7 +2147,7 @@ def run(settings: Settings, *, session: Any = None,
                 health(last_error='authentication_expired', last_error_at=clock(), failure_count=0)
                 log_run('notice', '登录已过期，下一轮重新认证')
             except (RemoteError, ValueError) as exc:
-                if isinstance(exc, RemoteError) and str(exc) == 'unexpected_origin':
+                if isinstance(exc, RemoteError) and str(exc) in ('unexpected_origin', 'violation_restricted'):
                     raise
                 if not background_poller and isinstance(exc, ValueError):
                     # The direct adapter has no reader to validate history before use.
@@ -2226,21 +2188,7 @@ def run(settings: Settings, *, session: Any = None,
         final_phase = 'failed'
         health(last_error=str(exc) if isinstance(exc, RemoteError) else 'configuration_or_state_invalid',
                last_error_at=clock())
-        failure_details = ''
-        if check_only:
-            reason = str(exc) if isinstance(exc, RemoteError) else type(exc).__name__
-            failure_details = f' stage={stage} reason={reason}'
-            if isinstance(exc, RemoteError) and exc.http_status is not None:
-                failure_details += f' http_status={exc.http_status}'
-            if isinstance(exc, RemoteError) and exc.host is not None:
-                failure_details += f' host={exc.host}'
-            if isinstance(exc, RemoteError) and exc.tls_reason is not None:
-                failure_details += f' tls_reason={exc.tls_reason}'
-            if isinstance(exc, RemoteError) and exc.proxy_used is not None:
-                failure_details += f' proxy_used={str(exc.proxy_used).lower()}'
-        if check_only:
-            print('event=task_failed' + failure_details, flush=True)
-        elif isinstance(exc, AuthenticationRejected):
+        if isinstance(exc, AuthenticationRejected):
             # The client normally emitted authentication_rejected before raising. Emit again only
             # when this process has not announced it yet (for example the credentials-missing
             # path), so one rejection does not write a duplicate event line. A persisted alert
@@ -2255,19 +2203,22 @@ def run(settings: Settings, *, session: Any = None,
                     http_status=(exc.http_status if isinstance(exc, RemoteError) else None),
                     request_not_sent=(exc.request_not_sent
                                       if isinstance(exc, RemoteError) else False))
-            emit('task_failed')
-        if not check_only:
-            flush_mail()
+            if isinstance(exc, RemoteError) and str(exc) == 'violation_restricted':
+                emit('task_failed', details='\n'.join([
+                    '需要你操作：学校提示当前账号因违约暂无法预约，程序已停止自动尝试；请待违约限制解除后在管理台重新启动。',
+                    progress_text(),
+                    f'账号：{account_label()}',
+                ]))
+            else:
+                emit('task_failed')
+        flush_mail()
         return 1
     except Exception:
         final_phase = 'failed'
         health(last_error='unexpected_failure', last_error_at=clock())
-        if check_only:
-            print('event=unexpected_failure', flush=True)
-        else:
-            log_run('task', 'unexpected_failure', outcome='failed')
-            emit('unexpected_failure')
-            flush_mail()
+        log_run('task', 'unexpected_failure', outcome='failed')
+        emit('unexpected_failure')
+        flush_mail()
         return 1
     finally:
         stop_poller()

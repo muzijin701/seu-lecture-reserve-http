@@ -2,7 +2,6 @@
 
 import hashlib
 import hmac
-import json
 import re
 import secrets
 import threading
@@ -24,29 +23,22 @@ def hash_password(password: str) -> str:
     return f'pbkdf2_sha256${ITERATIONS}${salt.hex()}${digest.hex()}'
 
 
-class Administrators:
-    def __init__(self, shared: Mapping[str, str], *, clock: Callable[[], float] = time.monotonic):
-        def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
-            result: dict[str, Any] = {}
-            for key, value in items:
-                if key in result:
-                    raise ValueError('admin_configuration_invalid')
-                result[key] = value
-            return result
+def validate_admin_mapping(admins: Any) -> dict[str, str]:
+    if (not isinstance(admins, Mapping) or not 1 <= len(admins) <= 128
+            or any(not isinstance(name, str) or not re.fullmatch(r'[\w.@-]{1,80}', name)
+                   or not isinstance(value, str) or not 1 <= len(value) <= 1024
+                   or (value.startswith('pbkdf2_sha256$') and not HASH_PATTERN.fullmatch(value))
+                   for name, value in admins.items())):
+        raise ValueError('admin_configuration_invalid')
+    return dict(admins)
 
-        try:
-            admins = json.loads(shared.get('SEU_WEB_ADMINS', '{}'), object_pairs_hook=unique)
-        except (TypeError, ValueError):
-            raise ValueError('admin_configuration_invalid') from None
-        if (not isinstance(admins, dict) or not 1 <= len(admins) <= 128
-                or any(not re.fullmatch(r'[\w.@-]{1,80}', name)
-                       or not isinstance(value, str) or not 1 <= len(value) <= 1024
-                       or (value.startswith('pbkdf2_sha256$') and not HASH_PATTERN.fullmatch(value))
-                       for name, value in admins.items())):
-            raise ValueError('admin_configuration_invalid')
+
+class Administrators:
+    def __init__(self, admins: Mapping[str, str], *, clock: Callable[[], float] = time.monotonic):
+        validated = validate_admin_mapping(admins)
         self.admins: dict[str, str] = {
             name: value if HASH_PATTERN.fullmatch(value) else hash_password(value)
-            for name, value in admins.items()
+            for name, value in validated.items()
         }
         self.clock = clock
         self.sessions: dict[str, dict[str, Any]] = {}
@@ -133,3 +125,40 @@ class Administrators:
     def logout(self, token: str) -> None:
         with self.lock:
             self.sessions.pop(token, None)
+
+
+class LocalSessionAuth:
+    """Process-local launch-token exchange and cookie sessions for local mode."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic):
+        self.clock = clock
+        self.launch_token = secrets.token_urlsafe(32)
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.lock = threading.Lock()
+
+    def clear(self) -> None:
+        with self.lock:
+            self.sessions.clear()
+
+    def _prune(self) -> None:
+        now = self.clock()
+        self.sessions = {key: value for key, value in self.sessions.items() if value['expires'] > now}
+
+    def exchange(self, token: str) -> tuple[str, dict[str, Any]] | None:
+        if not token or not hmac.compare_digest(token.encode(), self.launch_token.encode()):
+            return None
+        cookie = secrets.token_urlsafe(32)
+        session = dict(username='local', csrf=secrets.token_urlsafe(32), expires=self.clock() + SESSION_SECONDS)
+        with self.lock:
+            self._prune()
+            if len(self.sessions) >= 1024:
+                raise ValueError('login_rate_limited')
+            self.sessions[cookie] = session
+        return cookie, session
+
+    def session(self, token: str) -> dict[str, Any] | None:
+        if not token:
+            return None
+        with self.lock:
+            self._prune()
+            return self.sessions.get(token)
