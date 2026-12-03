@@ -1768,7 +1768,6 @@ def test_settings_api_updates_config_json_and_hot_restarts_workers(tmp_path):
                 'port': 465,
                 'username': 'sender@example.com',
                 'password': '',
-                'clear_password': False,
                 'mail_from': 'sender@example.com',
             },
             'revision': view['revision'],
@@ -1789,39 +1788,42 @@ def test_settings_api_updates_config_json_and_hot_restarts_workers(tmp_path):
             'vpn_ip': '192.0.2.99',
             'smtp': {
                 'host': '', 'port': 465, 'username': '', 'password': '',
-                'clear_password': False, 'mail_from': '',
+                'mail_from': '',
             },
             'revision': view['revision'],
         })
         assert stale.status_code == 409 and stale.json() == {'detail': 'configuration_conflict'}
 
-        # Clear password and change port reports restart_required=True.
-        cleared = client.put('/api/settings', json={
+        # Replacing the authorization code saves it without returning it to the browser.
+        replaced = client.put('/api/settings', json={
             'port': 18081,
             'vpn_ip': '',
             'smtp': {
-                'host': '', 'port': 465, 'username': '', 'password': '',
-                'clear_password': True, 'mail_from': '',
+                'host': 'smtp.example.com', 'port': 465, 'username': 'sender@example.com',
+                'password': 'synthetic-replacement-secret', 'mail_from': 'sender@example.com',
             },
             'revision': saved['revision'],
         })
-        assert cleared.status_code == 200
-        cleared_body = cleared.json()
-        assert cleared_body['smtp']['has_password'] is False
-        assert cleared_body['restart_required'] is True
-        assert cleared_body['port'] == 18081
+        assert replaced.status_code == 200
+        replaced_body = replaced.json()
+        assert replaced_body['smtp']['has_password'] is True
+        assert 'synthetic-replacement-secret' not in replaced.text
+        assert manager.shared['SMTP_PASSWORD'] == 'synthetic-replacement-secret'
+        assert replaced_body['restart_required'] is True
+        assert replaced_body['port'] == 18081
 
         # Invalid SMTP configuration is rejected before writing.
         bad_smtp = client.put('/api/settings', json={
             'port': 18081,
             'vpn_ip': '',
             'smtp': {
-                'host': 'smtp.example.com', 'port': 465, 'username': 'only-user@example.com',
-                'password': '', 'clear_password': False, 'mail_from': 'only-user@example.com',
+                'host': 'smtp.example.com', 'port': 465, 'username': '',
+                'password': '', 'mail_from': 'sender@example.com',
             },
-            'revision': cleared_body['revision'],
+            'revision': replaced_body['revision'],
         })
         assert bad_smtp.status_code == 409 and bad_smtp.json() == {'detail': 'mail_configuration_invalid'}
+        assert client.get('/api/settings').json()['revision'] == replaced_body['revision']
 
 
 def test_bind_socket_falls_back_in_local_mode_only():

@@ -318,6 +318,11 @@ input:not([type=checkbox]):focus{border-color:var(--accent)}
 input:not([type=checkbox]):user-invalid,input:not([type=checkbox])[aria-invalid="true"]{border-color:var(--danger)}
 input[readonly]{color:var(--muted);background:var(--surface-muted)}
 input::placeholder{color:var(--muted);font-weight:400}
+.credential-row{display:flex;align-items:center;gap:8px}
+.credential-status{flex:1;padding:9px 12px;border:1px solid var(--line-strong);border-radius:8px;background:var(--surface-muted);color:var(--muted);font-size:.875rem}
+.credential-status span{margin-inline-end:6px}
+.credential-action{flex:none;padding:7px 12px;font-size:.8125rem}
+.credential-action[data-reveal][aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent)}
 .form-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 fieldset{border:0;padding:0;margin:4px 0 13px;min-width:0}
 legend{font-size:.8125rem;font-weight:600;margin-bottom:8px;color:var(--text)}
@@ -405,9 +410,6 @@ dialog::backdrop{background:var(--backdrop);overflow:hidden;overscroll-behavior:
 .settings-meta dd{margin:0;font-family:ui-monospace,"Cascadia Code",Consolas,monospace;overflow-wrap:anywhere}
 .settings-dialog form{display:flex;flex-direction:column;min-height:0;flex:1}
 .settings-body{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding-right:4px}
-.settings-clear-row{display:flex;align-items:center;gap:7px;margin-bottom:11px;min-height:30px}
-.settings-clear-row input{accent-color:var(--accent);flex-shrink:0;width:16px;height:16px;margin:0;cursor:pointer}
-.settings-clear-row label{margin:0;font-size:.8125rem;font-weight:400;cursor:pointer}
 .settings-advanced{margin:6px 0 10px;border:1px solid var(--line);border-radius:8px;background:var(--surface-subtle)}
 .settings-advanced-summary{list-style:none;display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;font-size:.8125rem;font-weight:600;border-radius:8px;transition:background .15s}
 .settings-advanced-summary::-webkit-details-marker{display:none}
@@ -438,7 +440,7 @@ dialog::backdrop{background:var(--backdrop);overflow:hidden;overscroll-behavior:
 /* ---------- 响应式 ---------- */
 @media(pointer:coarse){
   input:not([type=checkbox]){font-size:max(1rem,1em)}
-  .account-actions button,.form-footer .primary,.form-footer .secondary,.quiet,.icon-button,.settings-trigger,.settings-advanced-summary,.settings-clear-row,.challenge-note .secondary,.checkbox-grid .check-item,.response-summary,.toast-close,.repo-link{min-height:44px}
+  .account-actions button,.form-footer .primary,.form-footer .secondary,.quiet,.icon-button,.settings-trigger,.settings-advanced-summary,.credential-action,.challenge-note .secondary,.checkbox-grid .check-item,.response-summary,.toast-close,.repo-link{min-height:44px}
 }
 @media(max-height:720px){
   .status-bar{position:static;top:auto;box-shadow:none}

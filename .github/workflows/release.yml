@@ -4,12 +4,73 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - name: Validate tag format
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag format"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify tagged project version
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::Release tag must match the version in tagged pyproject.toml"
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Reject an already published release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -s --arg tag "$TAG" 'any(.[][]; .tag_name == $tag and .draft == false)')
+          if [[ "$published" == true ]]; then
+            echo "::error::A published release already exists for $TAG"
+            exit 1
+          fi
+
   build:
+    needs: guard
     strategy:
       fail-fast: false
       matrix:
@@ -19,6 +80,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.guard.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify guarded tag commit
+        shell: bash
+        env:
+          TAG_COMMIT: ${{ needs.guard.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -57,7 +127,7 @@ jobs:
             dist/SHA256SUMS.txt
 
   publish:
-    needs: build
+    needs: [guard, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -66,6 +136,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.guard.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify guarded tag commit
+        shell: bash
+        env:
+          TAG_COMMIT: ${{ needs.guard.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -78,7 +157,6 @@ jobs:
           mkdir -p release-files
           find release-artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} release-files/ \;
           cat release-artifacts/*/SHA256SUMS.txt | sort -u > release-files/SHA256SUMS.txt
-          cp install.ps1 install.sh release-files/
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
@@ -86,7 +164,30 @@ jobs:
           subject-path: release-files/*
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-files/*
-          generate_release_notes: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]')
+          published=$(jq 'any(.[]; .draft == false)' <<< "$releases")
+          if [[ "$published" == true ]]; then
+            echo "::error::A published release already exists for $TAG"
+            exit 1
+          fi
+
+          draft_ids=$(jq -r '.[] | select(.draft == true) | .id' <<< "$releases")
+          while IFS= read -r draft_id; do
+            [[ -n "$draft_id" ]] || continue
+            endpoint="repos/$GITHUB_REPOSITORY/releases/$draft_id"
+            is_same_draft=$(gh api "$endpoint" |
+              jq --arg tag "$TAG" '.draft == true and .tag_name == $tag')
+            if [[ "$is_same_draft" != true ]]; then
+              echo "::error::Release changed during draft cleanup for $TAG"
+              exit 1
+            fi
+            gh api --method DELETE "$endpoint"
+          done <<< "$draft_ids"
+
+          gh release create "$TAG" --verify-tag --generate-notes release-files/*

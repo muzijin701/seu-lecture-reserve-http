@@ -29,6 +29,8 @@
 | [ADR-0022](adr/0022-streamlined-logging-and-diagnostics.md) | 三层日志收敛、诊断瘦身与单份覆盖轮转 |
 | [ADR-0023](adr/0023-web-only-console.md) | 收敛为纯 Web 管理台入口（移除预约 CLI 模式） |
 | [ADR-0024](adr/0024-portable-config-and-dual-mode-console.md) | 便携优先目录选址、`config.json` 与本机／服务器双运行模式 |
+| [ADR-0025](adr/0025-strict-portable-lock-and-guarded-release.md) | 严格锁定便携目录与 GitHub Release 发布校验 |
+| [ADR-0026](adr/0026-install-released-bundles-for-linux-servers.md) | 普通用户使用独立发布包，Linux 安装与开机自启分步配置 |
 
 ## 历史实战
 
@@ -54,4 +56,4 @@
 
 ## 维护者与 Agent
 
-修改项目前读 [AGENTS.md](../AGENTS.md)。领域文档的维护方法见[领域指南](agents/domain.md)，任务与规格见 [Issue tracker 指南](agents/issue-tracker.md)，分诊标签见[标签规则](agents/triage-labels.md)。
+修改项目前读 [AGENTS.md](../AGENTS.md)。源码运行、检查与打包见[开发者指南](development.md)。领域文档的维护方法见[领域指南](agents/domain.md)，任务与规格见 [Issue tracker 指南](agents/issue-tracker.md)，分诊标签见[标签规则](agents/triage-labels.md)。

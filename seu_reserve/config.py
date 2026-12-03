@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import stat
 import sys
 import threading
 from dataclasses import dataclass
@@ -61,36 +62,53 @@ def _dir_writable(path: Path) -> bool:
         return False
 
 
+def is_unsafe_link(info: os.stat_result) -> bool:
+    """Identify symlinks and Windows reparse points from an lstat result."""
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def _require_writable_dir(path: Path, info: os.stat_result) -> None:
+    if is_unsafe_link(info) or not stat.S_ISDIR(info.st_mode) or not _dir_writable(path):
+        raise ValueError('invalid_data_directory')
+
+
 def resolve_data_dir(*, executable: Path | None = None, frozen: bool | None = None,
                      home: Path | None = None,
                      project_root: Path | None = None) -> DataLocation:
-    """Resolve the single data directory: portable ``data/`` -> ``~/.seu-reserve``."""
+    """Use portable data when its entry exists, or use the user's data directory."""
     is_frozen = bool(getattr(sys, 'frozen', False)) if frozen is None else frozen
-    if is_frozen:
-        base = (Path(executable) if executable is not None else Path(sys.executable)).resolve().parent
-    else:
-        base = project_root if project_root is not None else Path(__file__).resolve().parent.parent
+    try:
+        if is_frozen:
+            base = (Path(executable) if executable is not None else Path(sys.executable)).resolve().parent
+            use_portable = True
+        else:
+            base = (project_root.resolve() if project_root is not None
+                    else Path(__file__).resolve().parent.parent)
+            installed = any(part.casefold() in {'site-packages', 'dist-packages'} for part in base.parts)
+            use_portable = not installed and (project_root is not None or (base / 'pyproject.toml').is_file())
 
-    portable = base / 'data'
-    if portable.is_dir() and _dir_writable(portable):
-        return DataLocation(portable.resolve(), 'portable')
+        if use_portable:
+            portable = base / 'data'
+            try:
+                info = portable.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                _require_writable_dir(portable, info)
+                return DataLocation(portable.resolve(), 'portable')
 
-    home_dir: Path | None
-    if home is not None:
-        home_dir = home
-    else:
-        try:
-            home_dir = Path.home()
-        except (RuntimeError, OSError):
-            home_dir = None
-
-    if home_dir is not None:
+        home_dir = home if home is not None else Path.home()
         home_candidate = home_dir / f'.{APP_DIR_NAME}'
-        if ((home_candidate.is_dir() and _dir_writable(home_candidate))
-                or (not home_candidate.exists() and home_dir.is_dir() and _dir_writable(home_dir))):
-            return DataLocation(home_candidate.resolve(), 'home')
-
-    raise ValueError('invalid_data_directory')
+        try:
+            info = home_candidate.lstat()
+        except FileNotFoundError:
+            _require_writable_dir(home_dir, home_dir.lstat())
+        else:
+            _require_writable_dir(home_candidate, info)
+        return DataLocation(home_candidate.resolve(), 'home')
+    except (OSError, RuntimeError):
+        raise ValueError('invalid_data_directory') from None
 
 
 def _clean_single_line(value: str) -> str:
@@ -120,15 +138,11 @@ class SmtpConfig(BaseModel):
         return value
 
 
-class SmtpUpdateInput(SmtpConfig):
-    clear_password: bool = False
-
-
 class SettingsInput(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     port: int = Field(ge=1, le=65535)
     vpn_ip: str = Field(default='', max_length=64)
-    smtp: SmtpUpdateInput
+    smtp: SmtpConfig
     revision: str = Field(min_length=1, max_length=128)
 
     @field_validator('vpn_ip')
@@ -324,12 +338,11 @@ class ConfigStore:
                 raise ValueError('configuration_or_state_invalid') from None
             if data.revision != current_rev:
                 raise ValueError('configuration_conflict')
-            password = '' if data.smtp.clear_password else (data.smtp.password or current.smtp.password)
             next_smtp = SmtpConfig(
                 host=data.smtp.host,
                 port=data.smtp.port,
                 username=data.smtp.username,
-                password=password,
+                password=data.smtp.password or current.smtp.password,
                 mail_from=data.smtp.mail_from,
             )
             updated = AppConfig(

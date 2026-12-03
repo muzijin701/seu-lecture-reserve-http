@@ -124,8 +124,12 @@
                   </div>
                   <div class="field">
                     <label for="account-password">学校密码</label>
-                    <p id="password-hint" class="field-hint">新增账号必填；编辑时留空则保留原密码。</p>
-                    <input id="account-password" name="password" type="password" maxlength="1024" autocomplete="new-password" enterkeyhint="next" aria-describedby="password-hint form-error" placeholder="编辑时可留空">
+                    <div class="credential-row">
+                      <span class="credential-status" data-saved hidden><span aria-hidden="true">••••••••</span> 已保存</span>
+                      <button class="secondary credential-action" type="button" data-replace aria-label="更换学校密码" hidden>更换</button>
+                      <input id="account-password" name="password" type="password" maxlength="1024" autocomplete="new-password" enterkeyhint="next" aria-describedby="form-error">
+                      <button class="secondary credential-action" type="button" data-reveal aria-label="显示学校密码" aria-pressed="false" aria-controls="account-password">显示</button>
+                    </div>
                   </div>
                   <div class="field">
                     <label for="account-recipient">收信邮箱 <span class="muted small">可选</span></label>
@@ -241,16 +245,17 @@
         </div>
         <div class="field">
           <label for="settings-smtp-username">发信邮箱 <span class="muted small">可选</span></label>
-          <input id="settings-smtp-username" name="smtp_username" type="email" inputmode="email" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="254" placeholder="留空关闭邮件通知" aria-describedby="settings-smtp-hint settings-error">
+          <input id="settings-smtp-username" name="smtp_username" type="email" inputmode="email" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="254" aria-describedby="settings-smtp-hint settings-error">
           <p id="settings-smtp-hint" class="field-hint">QQ、163、126、Gmail 仅需填写邮箱和授权码。</p>
         </div>
         <div class="field">
           <label for="settings-smtp-password">SMTP 授权码／密码</label>
-          <input id="settings-smtp-password" name="smtp_password" type="password" autocomplete="new-password" enterkeyhint="done" maxlength="1024" placeholder="留空保留原值" aria-describedby="settings-error">
-        </div>
-        <div id="settings-clear-password-row" class="check-item settings-clear-row" hidden>
-          <input type="checkbox" id="settings-clear-password" name="clear_password">
-          <label for="settings-clear-password">清空已保存授权码</label>
+          <div class="credential-row">
+            <span class="credential-status" data-saved hidden><span aria-hidden="true">••••••••</span> 已保存</span>
+            <button class="secondary credential-action" type="button" data-replace aria-label="更换 SMTP 授权码" hidden>更换</button>
+            <input id="settings-smtp-password" name="smtp_password" type="password" autocomplete="new-password" enterkeyhint="done" maxlength="1024" aria-describedby="settings-error">
+            <button class="secondary credential-action" type="button" data-reveal aria-label="显示 SMTP 授权码" aria-pressed="false" aria-controls="settings-smtp-password">显示</button>
+          </div>
         </div>
         <details id="settings-advanced" class="settings-advanced">
           <summary class="settings-advanced-summary">高级选项（自定义 SMTP 与备用网关）</summary>

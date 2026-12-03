@@ -361,6 +361,36 @@ function buildChoices() {
   });
 }
 
+function setupCredentialField(id) {
+  const input = $(id);
+  const row = input.parentElement;
+  const status = row.querySelector('[data-saved]');
+  const replace = row.querySelector('[data-replace]');
+  const reveal = row.querySelector('[data-reveal]');
+
+  function setVisible(visible) {
+    input.type = visible ? 'text' : 'password';
+    reveal.setAttribute('aria-pressed', String(visible));
+  }
+
+  function reset(saved) {
+    input.value = '';
+    setVisible(false);
+    input.hidden = reveal.hidden = saved;
+    status.hidden = replace.hidden = !saved;
+  }
+
+  replace.addEventListener('click', () => {
+    reset(false);
+    input.focus();
+  });
+  reveal.addEventListener('click', () => setVisible(input.type === 'password'));
+  return reset;
+}
+
+const resetAccountPassword = setupCredentialField('account-password');
+const resetSmtpPassword = setupCredentialField('settings-smtp-password');
+
 function populateForm(account) {
   const form = $('account-form');
   form.reset();
@@ -370,7 +400,7 @@ function populateForm(account) {
   ['name', 'username', 'recipient'].forEach(key => { form.elements[key].value = account?.[key] ?? ''; });
   form.elements.username.readOnly = !!account;
   form.elements.password.required = !account;
-  form.elements.password.value = '';
+  resetAccountPassword(Boolean(account));
   const options = account?.options ?? { online: true, offline: true, categories: metadata.categories, campuses: [] };
   ['online', 'offline'].forEach(key => { form.elements[key].checked = !!options[key]; });
   form.querySelectorAll('[name=categories]').forEach(el => { el.checked = options.categories.includes(el.value); });
@@ -1085,6 +1115,7 @@ function resetWorkspace() {
   creating = false;
   dirty = false;
   draftFor = '';
+  resetAccountPassword(false);
   lastConnectionState = 'init';
   $('connection-alert').textContent = '';
   dismissedChallenges.clear();
@@ -1234,10 +1265,11 @@ $('account-form').addEventListener('submit', async event => {
     categories: [...form.querySelectorAll('[name=categories]:checked')].map(el => el.value),
     campuses: [...form.querySelectorAll('[name=campuses]:checked')].map(el => el.value),
   };
+  const password = form.elements.password;
   const data = {
     name: form.elements.name.value.trim(),
     username: form.elements.username.value.trim(),
-    password: form.elements.password.value,
+    password: password.hidden ? '' : password.value,
     recipient: form.elements.recipient.value.trim(),
     options,
     revision: draftRevision,
@@ -1252,7 +1284,7 @@ $('account-form').addEventListener('submit', async event => {
     creating = false;
     dirty = false;
     draftFor = '';
-    form.elements.password.value = '';
+    resetAccountPassword(true);
     toast('账号配置已保存。');
     await refresh();
   } catch (error) {
@@ -1357,14 +1389,10 @@ function populateSettings(data) {
   $('settings-mode').textContent = `${modeLabels[data.mode] || data.mode} · ${data.host}:${data.port}${portInfo}`;
   $('settings-data-dir').textContent = `${data.data_dir}（${sourceLabels[data.data_source] || data.data_source}）`;
   const form = $('settings-form');
-  const hasPassword = Boolean(data.smtp?.has_password);
   form.elements.port.value = String(data.port);
   form.elements.vpn_ip.value = data.vpn_ip || '';
   form.elements.smtp_username.value = data.smtp?.username || '';
-  form.elements.smtp_password.value = '';
-  form.elements.smtp_password.placeholder = hasPassword ? '已设置（留空保留原值）' : '未设置（留空不保存）';
-  form.elements.clear_password.checked = false;
-  $('settings-clear-password-row').hidden = !hasPassword;
+  resetSmtpPassword(Boolean(data.smtp?.has_password));
   form.elements.smtp_host.value = data.smtp?.host || '';
   form.elements.smtp_port.value = String(data.smtp?.port ?? 465);
   form.elements.mail_from.value = data.smtp?.mail_from || '';
@@ -1399,6 +1427,7 @@ $('settings-dialog').addEventListener('close', () => {
   $('settings-dialog').returnValue = '';
   $('settings-error').textContent = '';
   clearSettingsInvalid();
+  resetSmtpPassword(false);
 });
 $('settings-form').addEventListener('input', event => {
   if (event.target instanceof HTMLElement && event.target.hasAttribute('aria-invalid')) {
@@ -1434,6 +1463,7 @@ $('settings-form').addEventListener('submit', async event => {
     $('settings-smtp-port').focus();
     return;
   }
+  const password = form.elements.smtp_password;
   const payload = {
     port,
     vpn_ip: form.elements.vpn_ip.value.trim(),
@@ -1441,8 +1471,7 @@ $('settings-form').addEventListener('submit', async event => {
       host: form.elements.smtp_host.value.trim(),
       port: smtpPort,
       username: form.elements.smtp_username.value.trim(),
-      password: form.elements.smtp_password.value,
-      clear_password: form.elements.clear_password.checked,
+      password: password.hidden ? '' : password.value,
       mail_from: form.elements.mail_from.value.trim(),
     },
     revision: settingsRevision,

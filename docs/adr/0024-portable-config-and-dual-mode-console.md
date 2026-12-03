@@ -6,6 +6,8 @@ status: accepted
 
 [文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [配置与排错](../usage.md) · [Web 与部署](../web.md)
 
+数据目录的链接与选址失败处理已由 [ADR-0025](0025-strict-portable-lock-and-guarded-release.md) 修订。
+
 此前版本依赖工作目录下的 `.env`、`state/` 目录、`seu-reserve-web` 入口及强制管理员登录，既不利于零配置单机使用，也使全球命令安装与网页修改全局配置（SMTP、备用网关、端口）缺少统一载体。本次适配确立**便携优先的统一数据目录、`config.json` 单一配置源、本机／服务器双运行模式**与精简后的 **`seu-reserve`** 唯一命令入口。
 
 ## 决策
