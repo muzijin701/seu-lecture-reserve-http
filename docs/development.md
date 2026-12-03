@@ -23,11 +23,13 @@ uv run --locked pytest -q
 uv run --locked --with "pyinstaller>=6.10" python scripts/build_release.py
 ```
 
-`mypy` 做静态检查，`pytest` 验证离线路径。打包脚本将当前平台的独立发布包输出到 `dist/`。
+`mypy` 做静态检查，`pytest` 运行离线回归。构建先写入私有暂存目录，验证后才整体替换 `dist/`；失败会保留上一份可用产物。现有产物如果含便携数据或链接，会拒绝替换。请先关闭便携版并把实际数据备份、移出 `dist/` 再重试。详见[发布决策](adr/0025-strict-portable-lock-and-guarded-release.md)。
 
-## 真实学校测试
+在本机生成发布包后，可以运行 `uv run --locked python -m scripts.check_release smoke`。它用临时目录验证便携启动、安装、覆盖升级和用户数据保留，无需学校账号，也不会使用现有数据。发布流程要求所有支持的平台通过检查，并核对各平台包及 SHA-256 后才公开 Release；随后用已公开的版本、附件地址和校验值更新 Scoop 与 Homebrew。
 
-预约行为以真实学校响应为准。创建或取消预约须按授权执行。真实开抢验收记录验证码就绪、提交时刻、学校确认和故障恢复。 [实战证据](agents/domain.md#实战证据)
+## 维护者实盘验收
+
+离线回归和发布包检查不代表真实学校预约成功。预约行为以真实学校响应为准。创建或取消预约须按授权执行。真实开抢验收记录验证码就绪、提交时刻、学校确认和故障恢复。 [实战证据](agents/domain.md#实战证据)
 
 ## OCR 选型与离线比较
 

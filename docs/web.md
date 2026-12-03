@@ -4,7 +4,7 @@
 
 ## 配置与启动
 
-安装和启动命令见 [README](../README.md#安装与启动)。
+安装和启动命令见 [README](../README.md#安装)。
 
 ### 本机模式
 
@@ -62,7 +62,7 @@
 
 ## systemd 常驻
 
-适用于使用 systemd 的 Linux x86-64 服务器。按 [README](../README.md#安装与启动) 安装后，以同一个有 `sudo` 权限的普通用户完成以下两步。示例使用 `~/.local/share/seu-reserve/seu-reserve`，请按实际位置填写程序的绝对路径。
+适用于使用 systemd 的 Linux x86-64 服务器。按 [README](../README.md#安装) 安装后，以同一个有 `sudo` 权限的普通用户完成以下两步。示例使用 `~/.local/share/seu-reserve/seu-reserve`，请按实际位置填写程序的绝对路径。
 
 ### 1. 配置并验证登录
 
@@ -119,7 +119,7 @@ sudo systemctl start seu-reserve.service
 ### 更新已有部署
 
 1. 停服并备份完整数据目录。
-2. 按 [README](../README.md#安装与启动) 沿用原安装方式更新，再用 `--version` 核对版本。便携模式需把备份的 `data/` 复制到新程序旁。
+2. 按 [README](../README.md#安装) 沿用原安装方式更新，再用 `--version` 核对版本。便携模式需把备份的 `data/` 复制到新程序旁。
 3. 启动程序并登录，确认账号与运行记录正常。用 systemd 的部署可执行 `sudo systemctl start seu-reserve.service`。
 
 普通更新保留账号数据。旧格式报 `state_invalid` 或需要恢复时，先保留备份再按[排错说明](usage.md#排错)核对。

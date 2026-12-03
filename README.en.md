@@ -1,72 +1,68 @@
 # SEU Lecture Reservation Console
 
-[中文](README.md) · [Documentation index](docs/README.md)
+[中文](README.md) · [Detailed documentation (Chinese)](docs/README.md)
 
-Manage university accounts from a Chinese-language web console. The client filters lectures, checks schedule conflicts, and books eligible activities automatically; SMS verification is completed in the console dialog.
-
-By default it starts in **local mode** (binds only `127.0.0.1` and prints a clickable tokenized launch URL in the terminal so you enter the dashboard without a password). Remote deployments can switch to **server mode** with mandatory administrator login (trusted LAN or VPN only). University passwords and cookies are stored locally in plaintext; requests to the university use certificate-verified HTTPS.
+Manage university accounts in a Chinese-language web console. The app filters lectures, checks for schedule conflicts, and books eligible activities.
 
 ![Lecture reservation console](docs/images/appearance-redacted.png)
 
-## Install and start
+## Supported platforms
 
-Choose one of the installation options below for Windows, macOS, or Linux. Release bundles include the Python runtime. For a Linux x86-64 server, follow the guide to install the console and start it automatically at boot. [Linux server deployment](docs/web.md#systemd-常驻)
+Windows x86-64, macOS on Apple silicon (ARM64), and Linux x86-64. The release bundle includes Python.
 
-### 1. Package Managers (Recommended)
+<a name="install-and-start"></a>
 
-- **Windows (Scoop)** (separates program files from user data in `~/.seu-reserve`):
-  ```powershell
-  scoop bucket add muzijin701 https://github.com/muzijin701/scoop-bucket
-  scoop install muzijin701/seu-reserve
-  ```
-- **macOS / Linux (Homebrew)**:
-  ```sh
-  brew tap muzijin701/tap
-  brew install seu-reserve
-  ```
+## Install
 
-### 2. One-Line Install Scripts
+**1. Package manager (recommended)**
 
-- **Windows (PowerShell)**:
-  ```powershell
-  irm https://raw.githubusercontent.com/MuZiJin701/seu-lecture-reserve-http/main/install.ps1 | iex
-  ```
-- **macOS / Linux**:
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/MuZiJin701/seu-lecture-reserve-http/main/install.sh | sh
-  ```
+Windows (Scoop):
 
-### 3. Portable Archives (GitHub Releases)
+```powershell
+scoop bucket add muzijin701 https://github.com/muzijin701/scoop-bucket
+scoop install muzijin701/seu-reserve
+```
 
-Download the archive for your platform (`windows-x86_64`, `linux-x86_64`, `macos-arm64`) from [Releases](https://github.com/MuZiJin701/seu-lecture-reserve-http/releases) and extract it. Each archive ships with an empty `data/` folder so it uses the **portable directory** out of the box.
+macOS or Linux (Homebrew):
 
-### Running & Data Directory
+```sh
+brew tap muzijin701/tap
+brew install seu-reserve
+```
 
-After installing with a package manager or the install script, run `seu-reserve` in a terminal. If the command is missing, use the full path printed by the installer or add the directory it specifies to `PATH`.
+**2. Manual download (portable mode)**
 
-For a portable bundle, open a terminal in the extracted folder. Run `.\seu-reserve.exe` in Windows PowerShell or `./seu-reserve` on macOS and Linux. In local mode, add `--open` to open your browser automatically.
+Choose the archive for your platform on [GitHub Releases](https://github.com/muzijin701/seu-lecture-reserve-http/releases/latest). Extract it into a new folder and keep the included `data/` folder.
 
-On first run, a default `config.json` is created in the data directory. Click the printed terminal link (for example `http://127.0.0.1:8080/?token=...`) to enter the console directly. To enable remote listening and administrator sign-in, switch to server mode in `config.json` (see [Web configuration](docs/web.md#配置与启动)).
+**3. Install script (without a package manager)**
 
-All configuration and state (`config.json`, `accounts.sqlite3`, `manager.lock`, `accounts/`) live in one **data directory**.
+Windows PowerShell:
 
-1. **Portable mode** uses the `data/` folder next to the executable. Portable archives include this folder. If the program cannot use it, startup fails with `invalid_data_directory`.
-2. **Installed mode** uses `~/.seu-reserve` in the current user's home directory. Scoop, Homebrew, and the one-line installers use this layout by default. [Data directory guide](docs/web.md#数据目录选址)
+```powershell
+irm https://raw.githubusercontent.com/muzijin701/seu-lecture-reserve-http/main/install.ps1 | iex
+```
 
-> [!NOTE]
-> This version uses `config.json` and the layout above, and is **not compatible with legacy `.env` files or legacy `state/` directories** (no automatic migration is performed).
+macOS or Linux:
 
-## Use
+```sh
+curl -fsSL https://raw.githubusercontent.com/muzijin701/seu-lecture-reserve-http/main/install.sh | sh
+```
 
-1. Open the launch link. In server mode, sign in as an administrator.
-2. Add a university account, choose lecture categories and campuses, then save. On-site bookings require a selected campus.
-3. Click Start and complete SMS verification if prompted.
-4. Check that the Run Log shows successful activity queries. Bookings continue after you close the browser until you stop the task or exit the program.
+## First use
 
-[Web console and updates](docs/web.md) · [Email and troubleshooting](docs/usage.md) · [Documentation index](docs/README.md)
+1. Run `seu-reserve`. For the portable bundle, open a terminal in the extracted folder and run `.\seu-reserve.exe` on Windows or `./seu-reserve` on macOS or Linux.
+2. Open the link printed in the terminal (or pass `--open` to open it automatically). Add a university account and pick your lecture categories. Select a campus to book in-person events.
+3. Save, then select Start. Complete SMS verification if prompted, and check the Run Log for successful activity queries. Closing the browser does not stop a task; select Stop or exit the program to end it.
 
-## Development and validation
+## Data and upgrades
 
-[Developer guide](docs/development.md) · [Glossary](GLOSSARY.md) · [Live validation status](docs/acceptance/validation-status.md)
+- Portable mode uses `data/` next to the program. Installing via a package manager or script uses `~/.seu-reserve`.
+- Stop the program and back up the entire data folder before updating. Use the original install method, or extract a new portable bundle and copy your old `data/` into it. Legacy `.env` and `state/` formats are incompatible and are not migrated automatically.
+- The data folder contains plaintext university passwords and cookies. Do not share it. See [backup and upgrades](docs/web.md#本地数据与恢复).
 
-Detailed guides are maintained in Chinese.
+## FAQ
+
+- **Command not found or console won't open?** Open a fresh terminal or use the full path printed by the installer. Use the link printed by the program. See [troubleshooting](docs/usage.md#排错).
+- **Need remote access or autostart?** The console listens on this computer only by default. Configure [server mode](docs/web.md#服务器模式) with admin sign-in for remote access, and expose it only on a trusted LAN or VPN. Linux supports [systemd](docs/web.md#systemd-常驻).
+
+[Development and packaging](docs/development.md) · [Validation status](docs/acceptance/validation-status.md) · [License](LICENSE)

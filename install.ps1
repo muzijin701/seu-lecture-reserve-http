@@ -73,17 +73,12 @@ try {
         Remove-Item -Path $BundledDataDir -Recurse -Force
     }
 
-    $DataInExtract = Join-Path $ExtractDir "data"
-    if (Test-Path $DataInExtract) {
-        Remove-Item -Path $DataInExtract -Recurse -Force
-    }
-
     $ParentDir = Split-Path -Parent $InstallDir
     if ($ParentDir) {
         New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null
     }
     $BackupDir = $null
-    $AllowedEntries = @("seu-reserve.exe", "seu-reserve", "_internal", ".seu-reserve-install")
+    $AllowedEntries = @("seu-reserve.exe", "seu-reserve", "_internal", "license", ".seu-reserve-install")
     if (Test-Path $InstallDir) {
         if (-not (Test-Path $InstallDir -PathType Container)) {
             throw "Install path '$InstallDir' exists and is not a directory."

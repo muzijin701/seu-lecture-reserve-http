@@ -1,70 +1,68 @@
 # 东南大学素养讲座预约控制台
 
-[English](README.en.md) · [文档导航](docs/README.md)
+[English](README.en.md) · [详细文档](docs/README.md)
 
-用中文网页管理多个学校账号，自动筛选讲座、检查时间冲突并预约；需要短信认证时在网页弹框中完成。
-
-默认以**本机模式**启动，只监听 `127.0.0.1`，点击终端中的启动链接即可进入控制台。远程部署可启用**服务器模式**，通过管理员账号登录，适用于可信局域网或 VPN。学校密码和 Cookie 明文保存在本地数据目录，访问学校使用校验证书的 HTTPS。
+在中文网页里管理多个学校账号，按条件筛选讲座、检查时间冲突并自动预约。
 
 ![讲座预约控制台界面](docs/images/appearance-redacted.png)
 
-## 安装与启动
+## 支持的平台
 
-支持 Windows、macOS 和 Linux。任选下面一种方式安装，发布包已包含 Python 运行环境。Linux x86-64 服务器请按常驻指南安装并启用开机自启。 [Linux 服务器部署](docs/web.md#systemd-常驻)
+Windows x86-64、macOS Apple 芯片（ARM64）、Linux x86-64。发布包自带 Python，无需另外安装。
 
-### 1. 包管理器（推荐）
+<a name="安装与启动"></a>
 
-- **Windows (Scoop)**（程序与数据目录分离，数据统一存入 `~/.seu-reserve`）：
-  ```powershell
-  scoop bucket add muzijin701 https://github.com/muzijin701/scoop-bucket
-  scoop install muzijin701/seu-reserve
-  ```
-- **macOS / Linux (Homebrew)**：
-  ```sh
-  brew tap muzijin701/tap
-  brew install seu-reserve
-  ```
+## 安装
 
-### 2. 一键安装脚本
+**1. 包管理器（推荐）**
 
-- **Windows (PowerShell)**：
-  ```powershell
-  irm https://raw.githubusercontent.com/MuZiJin701/seu-lecture-reserve-http/main/install.ps1 | iex
-  ```
-- **macOS / Linux**：
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/MuZiJin701/seu-lecture-reserve-http/main/install.sh | sh
-  ```
+Windows（Scoop）：
 
-### 3. GitHub Releases 便携压缩包
+```powershell
+scoop bucket add muzijin701 https://github.com/muzijin701/scoop-bucket
+scoop install muzijin701/seu-reserve
+```
 
-从 [Releases](https://github.com/MuZiJin701/seu-lecture-reserve-http/releases) 下载对应平台压缩包（`windows-x86_64`、`linux-x86_64`、`macos-arm64`）并解压即可运行。压缩包内置空 `data/` 目录，默认直接命中**便携目录**，可整包随拷随走。
+macOS／Linux（Homebrew）：
 
-### 启动与目录说明
+```sh
+brew tap muzijin701/tap
+brew install seu-reserve
+```
 
-通过包管理器或脚本安装后，在终端运行 `seu-reserve`。如果找不到命令，请使用安装器提示的完整路径或将安装器提示的目录加入 `PATH`。
+**2. 手动下载（便携模式）**
 
-使用便携包时，在解压目录的终端运行程序。Windows PowerShell 用 `.\seu-reserve.exe`，macOS 和 Linux 用 `./seu-reserve`。本机模式可在命令后加 `--open` 自动打开浏览器。
+到 [GitHub Releases](https://github.com/muzijin701/seu-lecture-reserve-http/releases/latest) 选对应平台的压缩包，完整解压到新目录，保留自带的 `data/`。
 
-首次启动会在数据目录自动生成 `config.json`。终端会输出本机访问链接（例如 `http://127.0.0.1:8080/?token=...`），点击链接即可直接进入主界面；需要远程访问与管理员登录时，在 `config.json` 中切换为服务器模式并配置管理员账号（见 [Web 操作与部署](docs/web.md#配置与启动)）。
+**3. 一键脚本（没有包管理器时）**
 
-所有配置和本地数据（`config.json`、`accounts.sqlite3`、`manager.lock`、`accounts/`）统一存放在同一个**数据目录**。
+Windows PowerShell：
 
-1. **便携模式**使用程序旁的 `data/`。便携压缩包自带该目录。若目录不可用，启动会报 `invalid_data_directory`。
-2. **安装模式**使用当前用户主目录下的 `~/.seu-reserve`。Scoop、Homebrew 和一键安装脚本默认采用此布局。 [数据目录选址](docs/web.md#数据目录选址)
+```powershell
+irm https://raw.githubusercontent.com/muzijin701/seu-lecture-reserve-http/main/install.ps1 | iex
+```
 
-> [!NOTE]
-> 本版本统一使用 `config.json` 与上述数据目录结构，**不兼容旧的 `.env` 配置文件及旧 `state/` 目录**，也不做自动迁移。
+macOS／Linux：
 
-## 使用
+```sh
+curl -fsSL https://raw.githubusercontent.com/muzijin701/seu-lecture-reserve-http/main/install.sh | sh
+```
 
-1. 打开启动链接。服务器模式用管理员账号登录。
-2. 添加学校账号，选择讲座类别和校区，再保存。线下场次需要选择校区。
-3. 点「启动预约」。弹出短信认证时，按提示完成验证。
-4. 在「运行记录」确认活动查询正常。关闭网页后，任务会继续运行，直到点「停止」或退出程序。
+## 第一次使用
 
-[网页操作与升级](docs/web.md) · [邮件与排错](docs/usage.md) · [文档导航](docs/README.md)
+1. 安装后运行 `seu-reserve`。便携版在解压目录运行 Windows 的 `.\seu-reserve.exe` 或 macOS／Linux 的 `./seu-reserve`。
+2. 点击终端里的启动链接打开管理台（也可加 `--open`）。添加学校账号，选择讲座类别；要预约线下场次须选校区。
+3. 点「保存」，再点「启动预约」。如有短信验证，按弹框提示完成，然后到「运行记录」确认活动查询正常。关闭网页不会停止任务，要结束请点「停止」或退出程序。
 
-## 开发与验证
+## 数据与升级
 
-[开发者指南](docs/development.md) · [术语表](GLOSSARY.md) · [实战验证状态](docs/acceptance/validation-status.md)
+- 便携版把数据放在程序旁的 `data/`；包管理器和脚本安装版使用 `~/.seu-reserve`。
+- 更新前停止程序并备份整个数据目录。安装版沿用原安装方式；便携版解压到新目录后复制旧 `data/`。旧版 `.env` 和 `state/` 不兼容，不会自动迁移。
+- 数据目录内含明文学校密码和 Cookie，勿公开分享。详见[备份与更新](docs/web.md#本地数据与恢复)。
+
+## 常见问题
+
+- **找不到命令或打不开网页？** 重开终端，或用安装器提示的完整路径启动；按终端输出的链接访问。更多错误见[排错](docs/usage.md#排错)。
+- **需要远程访问或开机启动？** 默认只监听本机。远程访问请配置[服务器模式](docs/web.md#服务器模式)，通过管理员登录，仅在可信局域网或 VPN 开放。Linux 可用 [systemd 常驻](docs/web.md#systemd-常驻)。
+
+[开发与打包](docs/development.md) · [验证状态](docs/acceptance/validation-status.md) · [许可证](LICENSE)

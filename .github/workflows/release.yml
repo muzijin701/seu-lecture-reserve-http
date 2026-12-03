@@ -74,7 +74,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            target: windows-x86_64
+            extension: zip
+          - os: ubuntu-latest
+            target: linux-x86_64
+            extension: tar.gz
+          - os: macos-15
+            target: macos-arm64
+            extension: tar.gz
 
     runs-on: ${{ matrix.os }}
 
@@ -106,24 +115,16 @@ jobs:
       - name: Build standalone release archive
         run: uv run --locked --with "pyinstaller>=6.10" python scripts/build_release.py
 
-      - name: Verify standalone CLI
-        shell: bash
-        run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            ./dist/seu-reserve-*/seu-reserve.exe --version
-            ./dist/seu-reserve-*/seu-reserve.exe --help
-          else
-            ./dist/seu-reserve-*/seu-reserve --version
-            ./dist/seu-reserve-*/seu-reserve --help
-          fi
+      - name: Smoke-test installation and upgrade
+        run: uv run --locked python -m scripts.check_release smoke
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.os }}
+          name: release-${{ matrix.target }}
+          if-no-files-found: error
           path: |
-            dist/*.zip
-            dist/*.tar.gz
+            dist/seu-reserve-*-${{ matrix.target }}.${{ matrix.extension }}
             dist/SHA256SUMS.txt
 
   publish:
@@ -151,12 +152,8 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: Collect release files and merge checksums
-        shell: bash
-        run: |
-          mkdir -p release-files
-          find release-artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} release-files/ \;
-          cat release-artifacts/*/SHA256SUMS.txt | sort -u > release-files/SHA256SUMS.txt
+      - name: Verify release artifacts and checksums
+        run: python3 -m scripts.check_release collect release-artifacts release-files
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2

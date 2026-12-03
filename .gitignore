@@ -14,3 +14,4 @@ manager.lock
 output/playwright/
 build/
 dist/
+.release-*/

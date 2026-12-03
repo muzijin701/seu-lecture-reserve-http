@@ -92,8 +92,6 @@ fi
 # Installed binaries use ~/.seu-reserve instead of portable data/ inside the bin directory.
 rm -rf "$UNPACK_DIR/data"
 
-rm -rf "$UNPACK_DIR/data"
-
 PARENT_DIR="$(dirname "$INSTALL_DIR")"
 mkdir -p "$PARENT_DIR" "$BIN_DIR"
 
@@ -107,7 +105,7 @@ if [ -e "$INSTALL_DIR" ]; then
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     base="$(basename "$entry")"
     case "$base" in
-      .|..|seu-reserve|_internal|.seu-reserve-install) ;;
+      .|..|seu-reserve|_internal|LICENSE|.seu-reserve-install) ;;
       *)
         echo "Error: Refusing to overwrite non-empty directory '$INSTALL_DIR' containing unrelated entry '$base'. Use a dedicated subdirectory." >&2
         exit 1
