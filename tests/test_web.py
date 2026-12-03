@@ -1,6 +1,7 @@
 """Offline authenticated console, admin auth, manager supervision, and security regressions."""
 
 import hashlib
+import io
 import json
 import os
 import queue
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1841,3 +1843,14 @@ def test_bind_socket_falls_back_in_local_mode_only():
             _bind_socket('127.0.0.1', busy_port, auto_fallback=False)
     finally:
         blocker.close()
+
+
+def test_redirected_windows_stdout_can_emit_startup_message(monkeypatch):
+    from seu_reserve import web as web_module
+
+    buffer = io.BytesIO()
+    with io.TextIOWrapper(buffer, encoding='cp1252') as redirected:
+        monkeypatch.setattr(web_module, 'sys', SimpleNamespace(platform='win32', stdout=redirected))
+        web_module._configure_redirected_stdout()
+        print('数据目录：便携目录', file=redirected, flush=True)
+        assert buffer.getvalue().decode('utf-8').splitlines() == ['数据目录：便携目录']

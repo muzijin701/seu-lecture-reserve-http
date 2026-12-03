@@ -14,6 +14,7 @@ import webbrowser
 from contextlib import asynccontextmanager
 from getpass import getpass
 from importlib.metadata import PackageNotFoundError, version as package_version
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -402,6 +403,13 @@ def _bind_socket(host: str, port: int, *, auto_fallback: bool) -> tuple[socket.s
     raise last_error
 
 
+def _configure_redirected_stdout() -> None:
+    # Frozen Windows builds can keep the ANSI encoding when stdout is a file or pipe,
+    # even when PYTHONUTF8 is set. Startup messages and paths may contain Chinese.
+    if sys.platform == 'win32' and isinstance(sys.stdout, TextIOWrapper) and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
+
+
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(prog='seu-reserve', description='SEU lecture reservation console')
@@ -416,6 +424,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError('invalid_admin_password')
             print(hash_password(password))
             return 0
+        _configure_redirected_stdout()
         location = resolve_data_dir()
         store = ConfigStore(location)
         config, _ = store.load_or_create()

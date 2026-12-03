@@ -90,7 +90,9 @@ def check_start(binary: Path, env: dict[str, str], log: Path, data: Path) -> Non
                         finally:
                             connection.close()
                     time.sleep(0.2)
-                raise ValueError('The release binary did not start the local web console')
+                detail = re.sub(rb'(?<=token=)[A-Za-z0-9_-]+', b'[redacted]', log.read_bytes())
+                tail = detail.decode('utf-8', errors='replace')[-1500:].strip()
+                raise ValueError(f'The local web console did not start (exit={process.poll()}): {tail}')
             finally:
                 if process.poll() is None:
                     process.terminate()
