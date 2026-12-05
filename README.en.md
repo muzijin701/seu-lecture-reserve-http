@@ -1,8 +1,8 @@
-# SEU Lecture Reservation Console
+# SEU Humanities & Science Literacy Lecture Console (`seu-reserve`)
 
-[中文](README.md) · [Detailed documentation (Chinese)](docs/README.md)
+[中文](README.md) · [Detailed documentation](docs/README.md)
 
-Manage university accounts in a Chinese-language web console. The app filters lectures, checks for schedule conflicts, and books eligible activities.
+Automated reservation console for Southeast University Humanities and Science Literacy Lectures. Manage multiple campus accounts in a local web UI, filter lectures, avoid schedule conflicts, and book automatically.
 
 ![Lecture reservation console](docs/images/appearance-redacted.png)
 
@@ -34,6 +34,12 @@ brew install seu-reserve
 
 Choose the archive for your platform on [GitHub Releases](https://github.com/muzijin701/seu-lecture-reserve-http/releases/latest). Extract it into a new folder and keep the included `data/` folder.
 
+| Platform | Filename ending | Run after extraction |
+| --- | --- | --- |
+| Windows x86-64 | `windows-x86_64.zip` | `.\seu-reserve.exe` |
+| macOS Apple silicon | `macos-arm64.tar.gz` | `./seu-reserve` |
+| Linux x86-64 | `linux-x86_64.tar.gz` | `./seu-reserve` |
+
 **3. Install script (without a package manager)**
 
 Windows PowerShell:
@@ -58,11 +64,12 @@ curl -fsSL https://raw.githubusercontent.com/muzijin701/seu-lecture-reserve-http
 
 - Portable mode uses `data/` next to the program. Installing via a package manager or script uses `~/.seu-reserve`.
 - Stop the program and back up the entire data folder before updating. Use the original install method, or extract a new portable bundle and copy your old `data/` into it. Legacy `.env` and `state/` formats are incompatible and are not migrated automatically.
-- The data folder contains plaintext university passwords and cookies. Do not share it. See [backup and upgrades](docs/web.md#本地数据与恢复).
+- The data folder contains plaintext university passwords and cookies. Do not share it. See [backup and upgrades](docs/web.en.md#local-data-and-recovery).
+- **Uninstall and cleanup**: Stop the program first. Run `scoop uninstall muzijin701/seu-reserve` or `brew uninstall seu-reserve` for package-manager installs; delete `%LOCALAPPDATA%\Programs\seu-reserve` (Windows) or `~/.local/share/seu-reserve` and `~/.local/bin/seu-reserve` (macOS / Linux) for script installs; or delete the extracted folder for portable copies. Delete `~/.seu-reserve` as well if you want to remove saved accounts and settings.
 
 ## FAQ
 
-- **Command not found or console won't open?** Open a fresh terminal or use the full path printed by the installer. Use the link printed by the program. See [troubleshooting](docs/usage.md#排错).
-- **Need remote access or autostart?** The console listens on this computer only by default. Configure [server mode](docs/web.md#服务器模式) with admin sign-in for remote access, and expose it only on a trusted LAN or VPN. Linux supports [systemd](docs/web.md#systemd-常驻).
+- **Command not found or console won't open?** Open a fresh terminal or use the full path printed by the installer. Use the link printed by the program. See [troubleshooting](docs/usage.en.md#troubleshooting).
+- **Need remote access or autostart?** The console listens on this computer only by default. Configure [server mode](docs/web.en.md#server-mode) with admin sign-in for remote access, and expose it only on a trusted LAN or VPN. Linux supports [systemd](docs/web.en.md#systemd-service).
 
 [Development and packaging](docs/development.md) · [Validation status](docs/acceptance/validation-status.md) · [License](LICENSE)

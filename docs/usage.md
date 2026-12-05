@@ -1,6 +1,6 @@
 # 使用指南：配置、邮件与排错
 
-[文档导航](README.md) · [Web 操作与部署](web.md) · [业务规则](requirements.md) · [查询策略](thread-query-strategy.md)
+[English](usage.en.md) · [文档导航](README.md) · [Web 操作与部署](web.md)
 
 首次安装与启动管理台见[项目首页](../README.md#安装)。本文供修改 `config.json` 配置、设置邮件、了解开抢流程和排查运行问题时使用；日常账号添加、短信认证、系统设置与启动停止均在管理台完成，操作说明见 [Web 操作与部署](web.md)。
 
@@ -98,32 +98,15 @@
 
 ## 状态与日志
 
-账号文件在 `<数据目录>/accounts/<id>/`。管理台运行记录直接展示本地状态；完整响应和个人活动信息属于私有数据，分享前须脱敏。
+账号文件保存在 `<数据目录>/accounts/<id>/`。日常只需在管理台的「运行记录」查看状态与进度；如需备份或排查，可了解以下文件位置（内含登录凭据与个人活动信息，**分享前请先脱敏**）：
 
 | 文件 | 内容 |
 | --- | --- |
 | `config.json` | 全局应用配置（运行模式、监听地址／端口、备用网关、SMTP 与管理员） |
-| `task.json` | 版本 3；任务、快照、最近 50 条运行记录、四接口最近业务响应及回执确认的预约 |
+| `task.json` | 账号任务状态、最近 50 条运行记录与已确认的预约 |
 | `task.lock` / `manager.lock` | 防止同一账号或管理服务被重复运行 |
-| `runner.log` | 管理台托管工作进程的标准输出与错误流（含安全 `event=...` 行），超过 1 MiB 启动覆盖 `.prev` |
-| `diagnostics.jsonl` | 账号私有诊断，含保活、预热、取码、提交、失败阶段及 `addReservation.do` 回执，超过 2 MiB 启动覆盖 `.prev` |
-| `device-fingerprint` / `trust-cookies.json` | 设备信任材料；Cookie 等效登录凭据 |
+| `runner.log` | 工作进程日志（超过 1 MiB 在启动时轮换为 `.prev`） |
+| `diagnostics.jsonl` | 账号诊断事件与提交回执（超过 2 MiB 在启动时轮换为 `.prev`） |
+| `device-fingerprint` / `trust-cookies.json` | 设备信任材料；Cookie 等效登录凭据，切勿分享 |
 
-四接口最近完整业务响应保存在 `task.json` 供管理台展示；`diagnostics.jsonl` 仅额外落盘 `addReservation.do` 提交回执，不再逐轮重复写三大读接口的整包响应（见 [ADR-0022](adr/0022-streamlined-logging-and-diagnostics.md)）。查询数组和验证码图片字符串保留，凭据与票据脱敏；正文未收全标记 `body_complete: false`。HEAD 无业务正文，只记预热结果，不覆盖最近业务响应。
-
-| 你要确认什么 | 重点记录 |
-| --- | --- |
-| 我的活动刷新是否派发／完成 | `prewarm_history_requested`／`history_refreshed` |
-| 主会话是否保活／预热 | `main_session_kept_alive`／`main_session_keepalive_failed` 与 `main_session_warmed`／`main_session_warm_failed`（另含 `history_session_kept_alive`、`captcha_session_kept_alive`），看耗时和 `connect_seconds`（null 表示复用连接） |
-| 验证码是否及时就绪 | `captcha_prefetch_started`、`captcha_prefetched`、`captcha_refilled`；看 `lead_seconds`、网络／OCR 耗时和 `connect_seconds` |
-| 何时提交、学校怎样回复 | `submission_started`／`submission_reply`；`submission_started.captcha_connect_seconds` 是取码会话建连，`submission_reply.connect_seconds` 是本次提交建连（null 表示复用连接）；正文看 `task.json` 或 `diagnostics.jsonl` 中 `addReservation.do` 的最近响应 |
-| 本次是否成功 | `reservation_confirmed` 的来源为 `submission_reply`，并核对双字段条件 |
-| 请求失败在哪一步 | `request_failed` 的 `reader`、`endpoint`、`stage`、`duration_seconds` 和各阶段耗时 |
-
-运行记录摘要保留脱敏 `msg` 或固定说明；`request_not_sent` 表示传输层确定请求尚未发出。`suppressed` 是合并的重复次数，事件行数不等于学校请求次数。`diagnostics.jsonl` 超过 2 MiB、`runner.log` 超过 1 MiB 时在启动时各自覆盖单份 `.prev` 备份，运行中不轮转。
-
-脱敏后的历次开抢时间线与实测结论归档在仓库内的[实战运行与开抢记录](acceptance/opening-runs.md)与[当前验证状态](acceptance/validation-status.md)。本机临时探针或原始证据可按日期放在已忽略的临时子目录；日常清理临时产物时保留 `config.json`、`accounts.sqlite3`、`accounts/`、锁和信任材料，若清空数据目录重新部署则以仓库内归档文档为准。
-
-## 当前业务数据契约与限制
-
-接口与字段见[学校接口](thread-query-strategy.md#学校接口)；已验证范围与实盘记录见[当前验证状态](acceptance/validation-status.md)及[实战运行与开抢记录](acceptance/opening-runs.md)。真实开抢流程与完整成功回执（`code=0`、`datas=1`）已通过 11 月 8 日、15 日、16 日与 24 日实盘验证；自然登录到期、开抢期连续查询故障及更多账号并发仍待后续场次取证。
+如需了解底层事件字段与实盘验证细节，见[开发与打包](development.md)和[验证状态](acceptance/validation-status.md)。

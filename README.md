@@ -1,8 +1,8 @@
-# 东南大学素养讲座预约控制台
+# 东南大学人文与科学素养讲座预约控制台（`seu-reserve`）
 
 [English](README.en.md) · [详细文档](docs/README.md)
 
-在中文网页里管理多个学校账号，按条件筛选讲座、检查时间冲突并自动预约。
+东南大学人文与科学素养讲座自动预约工具：通过本地网页管理多个一卡通账号，按条件筛选讲座、避开时间冲突并自动预约。
 
 ![讲座预约控制台界面](docs/images/appearance-redacted.png)
 
@@ -34,6 +34,12 @@ brew install seu-reserve
 
 到 [GitHub Releases](https://github.com/muzijin701/seu-lecture-reserve-http/releases/latest) 选对应平台的压缩包，完整解压到新目录，保留自带的 `data/`。
 
+| 平台 | 文件名结尾 | 解压后运行 |
+| --- | --- | --- |
+| Windows x86-64 | `windows-x86_64.zip` | `.\seu-reserve.exe` |
+| macOS Apple 芯片 | `macos-arm64.tar.gz` | `./seu-reserve` |
+| Linux x86-64 | `linux-x86_64.tar.gz` | `./seu-reserve` |
+
 **3. 一键脚本（没有包管理器时）**
 
 Windows PowerShell：
@@ -59,6 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/muzijin701/seu-lecture-reserve-http
 - 便携版把数据放在程序旁的 `data/`；包管理器和脚本安装版使用 `~/.seu-reserve`。
 - 更新前停止程序并备份整个数据目录。安装版沿用原安装方式；便携版解压到新目录后复制旧 `data/`。旧版 `.env` 和 `state/` 不兼容，不会自动迁移。
 - 数据目录内含明文学校密码和 Cookie，勿公开分享。详见[备份与更新](docs/web.md#本地数据与恢复)。
+- **卸载与清理**：先停止运行中的程序。包管理器版运行 `scoop uninstall muzijin701/seu-reserve` 或 `brew uninstall seu-reserve`；一键脚本版删除 `%LOCALAPPDATA%\Programs\seu-reserve`（Windows）或 `~/.local/share/seu-reserve` 与 `~/.local/bin/seu-reserve`（macOS / Linux）；便携版直接删除解压目录。如需清除账号配置，再删除 `~/.seu-reserve`。
 
 ## 常见问题
 

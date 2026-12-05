@@ -1,6 +1,6 @@
 # Web 操作与 Linux 部署
 
-[文档导航](README.md) · [README](../README.md) · [配置与排错](usage.md) · [业务规则](requirements.md)
+[English](web.en.md) · [文档导航](README.md) · [README](../README.md) · [配置与排错](usage.md)
 
 ## 配置与启动
 
