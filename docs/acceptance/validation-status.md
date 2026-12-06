@@ -1,6 +1,6 @@
 # 验证摘要
 
-[文档导航](../README.md) · [历次实战和只读检查](opening-runs.md) · [查询策略](../thread-query-strategy.md)
+[English](validation-status.en.md) · [文档导航](../README.md) · [历次实战和只读检查](opening-runs.md) · [查询策略](../thread-query-strategy.md)
 
 ## 自动化检查
 

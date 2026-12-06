@@ -1,6 +1,6 @@
 # SEU Humanities & Science Literacy Lecture Console (`seu-reserve`)
 
-[中文](README.md) · [Detailed documentation](docs/README.md)
+[中文](README.md) · [Detailed documentation](docs/README.en.md)
 
 Automated reservation console for Southeast University Humanities and Science Literacy Lectures. Manage multiple campus accounts in a local web UI, filter lectures, avoid schedule conflicts, and book automatically.
 
@@ -10,11 +10,9 @@ Automated reservation console for Southeast University Humanities and Science Li
 
 Windows x86-64, macOS on Apple silicon (ARM64), and Linux x86-64. The release bundle includes Python.
 
-<a name="install-and-start"></a>
-
 ## Install
 
-**1. Package manager (recommended)**
+### 1. Package manager (recommended)
 
 Windows (Scoop):
 
@@ -30,7 +28,7 @@ brew tap muzijin701/tap
 brew install seu-reserve
 ```
 
-**2. Manual download (portable mode)**
+### 2. Manual download (portable mode)
 
 Choose the archive for your platform on [GitHub Releases](https://github.com/muzijin701/seu-lecture-reserve-http/releases/latest). Extract it into a new folder and keep the included `data/` folder.
 
@@ -40,7 +38,7 @@ Choose the archive for your platform on [GitHub Releases](https://github.com/muz
 | macOS Apple silicon | `macos-arm64.tar.gz` | `./seu-reserve` |
 | Linux x86-64 | `linux-x86_64.tar.gz` | `./seu-reserve` |
 
-**3. Install script (without a package manager)**
+### 3. Install script (without a package manager)
 
 Windows PowerShell:
 
@@ -69,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/muzijin701/seu-lecture-reserve-http
 
 ## FAQ
 
-- **Command not found or console won't open?** Open a fresh terminal or use the full path printed by the installer. Use the link printed by the program. See [troubleshooting](docs/usage.en.md#troubleshooting).
+- **Command not found or console won't open?** Open a fresh terminal or use the full path printed by the installer. Use the link printed by the program. See [troubleshooting](docs/user-guide.en.md#troubleshooting).
 - **Need remote access or autostart?** The console listens on this computer only by default. Configure [server mode](docs/web.en.md#server-mode) with admin sign-in for remote access, and expose it only on a trusted LAN or VPN. Linux supports [systemd](docs/web.en.md#systemd-service).
 
-[Development and packaging](docs/development.md) · [Validation status](docs/acceptance/validation-status.md) · [License](LICENSE)
+[User guide](docs/user-guide.en.md) · [Web console and deployment](docs/web.en.md) · [Development and packaging](docs/development.en.md) · [Validation status](docs/acceptance/validation-status.en.md) · [Changelog](CHANGELOG.en.md) · [License](LICENSE)

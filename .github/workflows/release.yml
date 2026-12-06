@@ -147,6 +147,20 @@ jobs:
           TAG_COMMIT: ${{ needs.guard.outputs.commit }}
         run: test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
 
+      - name: Check out bilingual changelogs and extractor
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-source
+          persist-credentials: false
+
+      - name: Generate bilingual release notes
+        env:
+          TAG: ${{ needs.guard.outputs.tag }}
+        run: |
+          python3 release-source/scripts/extract_release_notes.py \
+            "$TAG" --output release-notes.md
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -187,4 +201,4 @@ jobs:
             gh api --method DELETE "$endpoint"
           done <<< "$draft_ids"
 
-          gh release create "$TAG" --verify-tag --generate-notes release-files/*
+          gh release create "$TAG" --verify-tag --title "seu-reserve $TAG" --notes-file release-notes.md release-files/*

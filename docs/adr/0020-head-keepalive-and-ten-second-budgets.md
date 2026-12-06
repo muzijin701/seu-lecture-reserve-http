@@ -4,7 +4,7 @@ status: accepted
 
 # 开放前分线程 HEAD 保活与统一十秒预算
 
-[文档导航](../README.md) · [当前查询策略](../thread-query-strategy.md) · [ADR-0017](0017-main-prewarm-and-authentication-signal.md) · [ADR-0022](0022-streamlined-logging-and-diagnostics.md)
+[English](0020-head-keepalive-and-ten-second-budgets.en.md) · [文档导航](../README.md) · [当前查询策略](../thread-query-strategy.md) · [ADR-0017](0017-main-prewarm-and-authentication-signal.md) · [ADR-0022](0022-streamlined-logging-and-diagnostics.md)
 
 [2026 年 11 月 19 日实战](../acceptance/opening-runs.md#2026-11-19)中，两条任务各做了三次主会话预热，全部超时。分阶段诊断显示，部分请求在 TCP 建连后卡在 TLS。短预算用尽后会发起下一次建连，六次预热耗尽了开放前的准备窗口。此前对同一学校服务器的探测显示连接空闲超过约 120 秒会被关闭，而普通时段已认证连接在空闲 32 秒与 65 秒后均可复用。
 

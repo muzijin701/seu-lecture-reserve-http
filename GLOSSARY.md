@@ -1,6 +1,6 @@
 # 讲座预约术语
 
-[文档导航](docs/README.md) · [业务规则](docs/requirements.md) · [查询策略](docs/thread-query-strategy.md)
+[English](GLOSSARY.en.md) · [文档导航](docs/README.md) · [业务规则](docs/requirements.md) · [查询策略](docs/thread-query-strategy.md)
 
 本表统一名词含义。具体条件、时间和重试次数分别见业务规则与查询策略。
 

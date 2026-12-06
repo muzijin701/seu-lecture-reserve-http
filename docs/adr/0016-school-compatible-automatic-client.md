@@ -4,7 +4,7 @@ status: accepted
 
 # 对齐学校前端的自动预约客户端
 
-[文档导航](../README.md) · [业务规则](../requirements.md) · [查询策略](../thread-query-strategy.md)
+[English](0016-school-compatible-automatic-client.en.md) · [文档导航](../README.md) · [业务规则](../requirements.md) · [查询策略](../thread-query-strategy.md)
 
 2026 年 11 月 7 日，用户确认项目定位为替代学校前端的自动预约客户端。本决策记录成功判断、未知回执、管理台和状态格式的取舍；预热分类、三次预算和认证职责由 [ADR-0017](0017-main-prewarm-and-authentication-signal.md) 说明，违约禁约停机与业务限流观测边界由 [ADR-0021](0021-submission-restriction-and-rate-limit.md) 补充。
 

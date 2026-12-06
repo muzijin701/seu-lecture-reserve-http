@@ -1,6 +1,6 @@
 # 使用指南：配置、邮件与排错
 
-[English](usage.en.md) · [文档导航](README.md) · [Web 操作与部署](web.md)
+[English](user-guide.en.md) · [文档导航](README.md) · [Web 操作与部署](web.md)
 
 首次安装与启动管理台见[项目首页](../README.md#安装)。本文供修改 `config.json` 配置、设置邮件、了解开抢流程和排查运行问题时使用；日常账号添加、短信认证、系统设置与启动停止均在管理台完成，操作说明见 [Web 操作与部署](web.md)。
 

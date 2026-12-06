@@ -4,7 +4,7 @@ status: accepted
 
 # 便携优先目录选址、`config.json` 与双运行模式
 
-[文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [配置与排错](../usage.md) · [Web 与部署](../web.md)
+[English](0024-portable-config-and-dual-mode-console.en.md) · [文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [配置与排错](../user-guide.md) · [Web 与部署](../web.md)
 
 数据目录的链接与选址失败处理已由 [ADR-0025](0025-strict-portable-lock-and-guarded-release.md) 修订。
 

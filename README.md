@@ -10,11 +10,9 @@
 
 Windows x86-64、macOS Apple 芯片（ARM64）、Linux x86-64。发布包自带 Python，无需另外安装。
 
-<a name="安装与启动"></a>
-
 ## 安装
 
-**1. 包管理器（推荐）**
+### 1. 包管理器（推荐）
 
 Windows（Scoop）：
 
@@ -30,7 +28,7 @@ brew tap muzijin701/tap
 brew install seu-reserve
 ```
 
-**2. 手动下载（便携模式）**
+### 2. 手动下载（便携模式）
 
 到 [GitHub Releases](https://github.com/muzijin701/seu-lecture-reserve-http/releases/latest) 选对应平台的压缩包，完整解压到新目录，保留自带的 `data/`。
 
@@ -40,7 +38,7 @@ brew install seu-reserve
 | macOS Apple 芯片 | `macos-arm64.tar.gz` | `./seu-reserve` |
 | Linux x86-64 | `linux-x86_64.tar.gz` | `./seu-reserve` |
 
-**3. 一键脚本（没有包管理器时）**
+### 3. 一键脚本（没有包管理器时）
 
 Windows PowerShell：
 
@@ -69,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/muzijin701/seu-lecture-reserve-http
 
 ## 常见问题
 
-- **找不到命令或打不开网页？** 重开终端，或用安装器提示的完整路径启动；按终端输出的链接访问。更多错误见[排错](docs/usage.md#排错)。
+- **找不到命令或打不开网页？** 重开终端，或用安装器提示的完整路径启动；按终端输出的链接访问。更多错误见[排错](docs/user-guide.md#排错)。
 - **需要远程访问或开机启动？** 默认只监听本机。远程访问请配置[服务器模式](docs/web.md#服务器模式)，通过管理员登录，仅在可信局域网或 VPN 开放。Linux 可用 [systemd 常驻](docs/web.md#systemd-常驻)。
 
-[开发与打包](docs/development.md) · [验证状态](docs/acceptance/validation-status.md) · [许可证](LICENSE)
+[使用指南](docs/user-guide.md) · [Web 操作与部署](docs/web.md) · [开发与打包](docs/development.md) · [验证状态](docs/acceptance/validation-status.md) · [更新日志](CHANGELOG.md) · [许可证](LICENSE)

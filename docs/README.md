@@ -1,12 +1,12 @@
 # 文档导航
 
-[项目首页](../README.md) · [English](../README.en.md)
+[English](README.en.md) · [项目首页](../README.md) · [更新日志](../CHANGELOG.md)
 
 ## 使用与维护
 
 - [安装与首次使用](../README.md#安装)
 - [管理账号、部署、备份和升级](web.md)
-- [配置、邮件和故障排查](usage.md)
+- [配置、邮件和故障排查](user-guide.md)
 
 ## 开发与验证
 

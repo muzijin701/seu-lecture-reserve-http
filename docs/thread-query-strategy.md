@@ -1,8 +1,8 @@
 # 预约查询策略
 
-[文档导航](README.md) · [业务规则](requirements.md) · [使用指南](usage.md) · [当前验证状态](acceptance/validation-status.md)
+[English](thread-query-strategy.en.md) · [文档导航](README.md) · [业务规则](requirements.md) · [使用指南](user-guide.md) · [当前验证状态](acceptance/validation-status.md)
 
-本文用时间线和分工表说明程序平时怎么查、临近开放怎么保活与预热、出错或掉线后怎么恢复。账号操作看[使用指南](usage.md)，筛选、冲突和计数规则看[业务规则](requirements.md)。
+本文用时间线和分工表说明程序平时怎么查、临近开放怎么保活与预热、出错或掉线后怎么恢复。账号操作看[使用指南](user-guide.md)，筛选、冲突和计数规则看[业务规则](requirements.md)。
 
 ## 程序怎么配合工作
 
@@ -158,4 +158,4 @@ HEAD 保活与预热只检查状态、不读正文：收到 HTTP 200 即完成�
 
 管理台可查看最近 50 条运行记录，以及四个业务接口各自最近一次响应（HEAD 保活与预热只记结果和耗时）。提交回执（`addReservation.do`）及保活、预热、取码、失败阶段指标写入账号私有 `diagnostics.jsonl`（三大读接口的整包响应仅保留最新一笔于 `task.json` 供管理台展示，不重复落盘诊断）；凭据与票据均会脱敏，个人活动详情仍属私有数据；正文未收全时会标为 `body_complete: false`。
 
-排查保活、预热、取码、提交时刻或失败阶段的具体字段，看[状态与日志](usage.md#状态与日志)。设计取舍见 [ADR-0020](adr/0020-head-keepalive-and-ten-second-budgets.md) 与 [ADR-0022](adr/0022-streamlined-logging-and-diagnostics.md)，已验证范围与待验证项见[当前验证状态](acceptance/validation-status.md)。
+排查保活、预热、取码、提交时刻或失败阶段的具体字段，看[状态与日志](user-guide.md#状态与日志)。设计取舍见 [ADR-0020](adr/0020-head-keepalive-and-ten-second-budgets.md) 与 [ADR-0022](adr/0022-streamlined-logging-and-diagnostics.md)，已验证范围与待验证项见[当前验证状态](acceptance/validation-status.md)。

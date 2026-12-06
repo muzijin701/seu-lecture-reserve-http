@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="${SEU_RESERVE_REPO:-MuZiJin701/seu-lecture-reserve-http}"
+REPO="${SEU_RESERVE_REPO:-muzijin701/seu-lecture-reserve-http}"
 INSTALL_DIR="${SEU_RESERVE_INSTALL_DIR:-$HOME/.local/share/seu-reserve}"
 BIN_DIR="${SEU_RESERVE_BIN_DIR:-$HOME/.local/bin}"
 LOCAL_ARCHIVE="${SEU_RESERVE_ARCHIVE:-}"
@@ -91,14 +91,29 @@ fi
 
 # Installed binaries use ~/.seu-reserve instead of portable data/ inside the bin directory.
 rm -rf "$UNPACK_DIR/data"
+[ -f "$UNPACK_DIR/.seu-reserve-install" ] || printf '%s\n' "seu-reserve" > "$UNPACK_DIR/.seu-reserve-install"
 
-PARENT_DIR="$(dirname "$INSTALL_DIR")"
-mkdir -p "$PARENT_DIR" "$BIN_DIR"
+INSTALL_NAME="$(basename -- "$INSTALL_DIR")"
+case "$INSTALL_NAME" in
+  /|.|..)
+    echo "Error: Use a dedicated installation subdirectory." >&2
+    exit 1
+    ;;
+esac
+PARENT_DIR="$(dirname -- "$INSTALL_DIR")"
+mkdir -p -- "$PARENT_DIR" "$BIN_DIR"
+PARENT_DIR="$(cd -- "$PARENT_DIR" && pwd -P)"
+INSTALL_DIR="${PARENT_DIR%/}/$INSTALL_NAME"
+
+if [ -d "$BIN_DIR/seu-reserve" ] && [ ! -L "$BIN_DIR/seu-reserve" ]; then
+  echo "Error: Cannot replace directory '$BIN_DIR/seu-reserve' with a symlink." >&2
+  exit 1
+fi
 
 BACKUP_DIR=""
-if [ -e "$INSTALL_DIR" ]; then
-  if [ ! -d "$INSTALL_DIR" ]; then
-    echo "Error: Install path '$INSTALL_DIR' exists and is not a directory." >&2
+if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+  if [ ! -d "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+    echo "Error: Install path '$INSTALL_DIR' must be a directory that is not a link." >&2
     exit 1
   fi
   for entry in "$INSTALL_DIR"/* "$INSTALL_DIR"/.*; do
@@ -113,32 +128,41 @@ if [ -e "$INSTALL_DIR" ]; then
     esac
   done
   BACKUP_DIR="${INSTALL_DIR}.bak.$$"
-  rm -rf "$BACKUP_DIR"
-  if ! mv "$INSTALL_DIR" "$BACKUP_DIR"; then
+  if [ -e "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ] || ! mv "$INSTALL_DIR" "$BACKUP_DIR"; then
     echo "Error: Failed to move existing installation '$INSTALL_DIR' (stop running seu-reserve processes and retry)." >&2
     exit 1
   fi
 fi
 
+INSTALL_CREATED=0
 restore_backup() {
-  rm -rf "$INSTALL_DIR"
-  if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
-    mv "$BACKUP_DIR" "$INSTALL_DIR" >/dev/null 2>&1 || true
+  if [ "$INSTALL_CREATED" = "1" ]; then
+    rm -rf "$INSTALL_DIR" || return 1
+  fi
+  if [ -n "$BACKUP_DIR" ]; then
+    if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+      return 1
+    fi
+    mv "$BACKUP_DIR" "$INSTALL_DIR" || return 1
   fi
 }
 
-if ! mkdir -p "$INSTALL_DIR" || ! cp -R "$UNPACK_DIR"/. "$INSTALL_DIR"/; then
-  restore_backup
+if mkdir "$INSTALL_DIR"; then
+  INSTALL_CREATED=1
+fi
+if [ "$INSTALL_CREATED" = "0" ] ||
+   ! cp -RP "$UNPACK_DIR"/. "$INSTALL_DIR"/ ||
+   ! chmod +x "$INSTALL_DIR/seu-reserve" ||
+   ! ln -snf "$INSTALL_DIR/seu-reserve" "$BIN_DIR/seu-reserve"; then
   echo "Error: Failed to install into '$INSTALL_DIR'." >&2
+  if ! restore_backup; then
+    echo "Error: Could not restore '$INSTALL_DIR'. Backup directory: '$BACKUP_DIR'." >&2
+  fi
   exit 1
 fi
-if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+if [ -n "$BACKUP_DIR" ]; then
   rm -rf "$BACKUP_DIR"
 fi
-[ -f "$INSTALL_DIR/.seu-reserve-install" ] || printf '%s\n' "seu-reserve" > "$INSTALL_DIR/.seu-reserve-install"
-chmod +x "$INSTALL_DIR/seu-reserve"
-
-ln -sf "$INSTALL_DIR/seu-reserve" "$BIN_DIR/seu-reserve"
 
 if [ "$NO_MODIFY_PATH" != "1" ]; then
   case ":${PATH}:" in

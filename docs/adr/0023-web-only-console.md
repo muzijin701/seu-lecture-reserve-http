@@ -4,7 +4,7 @@ status: accepted
 
 # 收敛为纯 Web 管理台入口（移除预约 CLI 模式）
 
-[文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [配置与排错](../usage.md) · [Web 与部署](../web.md)
+[English](0023-web-only-console.en.md) · [文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [配置与排错](../user-guide.md) · [Web 与部署](../web.md)
 
 多账号 HTTP 管理台已成为实际唯一常用入口；此前保留的预约命令行入口 `seu-reserve`（`seu_reserve/cli.py`）及其 `--account`、`--check`、`--status`、`--test-mail`、`--new-task` 模式，以及 `.env` 中 14 个早期单账号配置键，既与管理台的运行模型和排错界面长期重复，又在执行引擎 `app.run()` 内留下多处只读测试与兼容分支。经用户确认，项目收敛为纯 Web 管理台入口。
 
@@ -21,7 +21,7 @@ status: accepted
   - 移除 14 个旧单账号与调度环境变量（`SEU_CARD_NUMBER`、`SEU_USERNAME`、`SEU_PASSWORD`、`SEU_PREFERRED_LECTURES`、`SEU_REQUIRED_CATEGORIES`、`SEU_PREFERRED_CAMPUS`、`SEU_ENABLE_ONLINE`、`SEU_ENABLE_OFFLINE`、`SEU_STATE_DIR`、`SEU_MAIL_SUCCESS`、`MAIL_TO`、`SEU_CAPTCHA_PREFETCH`、`SEU_PREWARM`、`SEU_TRUST_DEVICE`），未在白名单内的配置键一律按 `unknown_configuration_key` 拒绝；`data_root_from()` 默认使用 `SEU_DATA_DIR`（未设置时为 `state`），不再回退 `SEU_STATE_DIR`。
 - **统一术语并保留文档职责分工**：
   - 在 [术语表](../../GLOSSARY.md) 中删除过渡术语“纳管学校账号”，统一称“学校账号”。
-  - 保留 [使用指南](../usage.md) 与 [Web 与部署](../web.md) 的两篇文档分工，只清理其中残留的预约 CLI 用法与旧变量说明，避免一次性重排带来断链。
+  - 保留 [使用指南](../user-guide.md) 与 [Web 与部署](../web.md) 的两篇文档分工，只清理其中残留的预约 CLI 用法与旧变量说明，避免一次性重排带来断链。
 
 ## 备选与舍弃
 

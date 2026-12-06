@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:SEU_RESERVE_REPO) { $env:SEU_RESERVE_REPO } else { "MuZiJin701/seu-lecture-reserve-http" }
+$Repo = if ($env:SEU_RESERVE_REPO) { $env:SEU_RESERVE_REPO } else { "muzijin701/seu-lecture-reserve-http" }
 $InstallDir = if ($env:SEU_RESERVE_INSTALL_DIR) { $env:SEU_RESERVE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\seu-reserve" }
 $LocalArchive = $env:SEU_RESERVE_ARCHIVE
 $NoModifyPath = $env:SEU_RESERVE_NO_MODIFY_PATH -eq "1"
@@ -18,7 +18,7 @@ New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 try {
     if ($LocalArchive) {
-        $ArchivePath = (Resolve-Path $LocalArchive).Path
+        $ArchivePath = (Resolve-Path -LiteralPath $LocalArchive).Path
     } else {
         $ReleaseApi = "https://api.github.com/repos/$Repo/releases/latest"
         Write-Host "Fetching latest release metadata from $Repo..."
@@ -40,7 +40,7 @@ try {
         Invoke-WebRequest -Uri $SumsAsset.browser_download_url -OutFile $SumsPath
 
         $ExpectedHash = $null
-        foreach ($line in (Get-Content -Path $SumsPath -Encoding UTF8)) {
+        foreach ($line in (Get-Content -LiteralPath $SumsPath -Encoding UTF8)) {
             if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
                 if ($Matches[2] -eq $Asset.name) {
                     $ExpectedHash = $Matches[1].ToLowerInvariant()
@@ -51,7 +51,7 @@ try {
         if (-not $ExpectedHash) {
             throw "Checksum entry for '$($Asset.name)' not found in SHA256SUMS.txt."
         }
-        $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ArchivePath).Hash.ToLowerInvariant()
+        $ActualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchivePath).Hash.ToLowerInvariant()
         if ($ActualHash -ne $ExpectedHash) {
             throw "SHA256 verification failed for $($Asset.name): expected $ExpectedHash, got $ActualHash."
         }
@@ -61,58 +61,75 @@ try {
     $ExtractDir = Join-Path $TempDir "unpacked"
     New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null
     Write-Host "Extracting archive..."
-    Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
+    Expand-Archive -LiteralPath $ArchivePath -DestinationPath $ExtractDir -Force
 
-    if (-not (Test-Path (Join-Path $ExtractDir "seu-reserve.exe"))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $ExtractDir "seu-reserve.exe") -PathType Leaf)) {
         throw "Archive verification failed: seu-reserve.exe not found in extracted package."
     }
 
     # Installed binaries use ~/.seu-reserve instead of portable data/ next to the executable.
     $BundledDataDir = Join-Path $ExtractDir "data"
-    if (Test-Path $BundledDataDir) {
-        Remove-Item -Path $BundledDataDir -Recurse -Force
+    if (Test-Path -LiteralPath $BundledDataDir) {
+        Remove-Item -LiteralPath $BundledDataDir -Recurse -Force
     }
 
-    $ParentDir = Split-Path -Parent $InstallDir
-    if ($ParentDir) {
-        New-Item -ItemType Directory -Force -Path $ParentDir | Out-Null
+    $Target = [System.IO.DirectoryInfo]($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir))
+    if (-not $Target.Parent) {
+        throw "Use a dedicated installation subdirectory instead of the root directory."
     }
+    New-Item -ItemType Directory -Force -Path $Target.Parent.FullName | Out-Null
+    $InstallDir = Join-Path $Target.Parent.FullName $Target.Name
     $BackupDir = $null
-    $AllowedEntries = @("seu-reserve.exe", "seu-reserve", "_internal", "license", ".seu-reserve-install")
-    if (Test-Path $InstallDir) {
-        if (-not (Test-Path $InstallDir -PathType Container)) {
-            throw "Install path '$InstallDir' exists and is not a directory."
+    $AllowedEntries = @("seu-reserve.exe", "seu-reserve", "_internal", "LICENSE", ".seu-reserve-install")
+    if (Test-Path -LiteralPath $InstallDir) {
+        $Existing = Get-Item -LiteralPath $InstallDir -Force
+        if (-not $Existing.PSIsContainer -or ($Existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "Install path '$InstallDir' must be a directory that is not a link."
         }
-        foreach ($item in (Get-ChildItem -Force -Path $InstallDir)) {
-            if ($AllowedEntries -notcontains $item.Name.ToLowerInvariant()) {
+        foreach ($item in (Get-ChildItem -Force -LiteralPath $InstallDir)) {
+            if ($AllowedEntries -notcontains $item.Name) {
                 throw "Refusing to overwrite non-empty directory '$InstallDir' containing unrelated entry '$($item.Name)'. Use a dedicated subdirectory such as '$env:LOCALAPPDATA\Programs\seu-reserve'."
             }
         }
         $BackupDir = "$InstallDir.bak-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
         try {
-            Move-Item -Path $InstallDir -Destination $BackupDir -ErrorAction Stop
+            [System.IO.Directory]::Move($InstallDir, $BackupDir)
         } catch {
             throw "Failed to move existing installation '$InstallDir' (is seu-reserve still running? Stop it and retry): $($_.Exception.Message)"
         }
     }
 
     Write-Host "Installing to $InstallDir..."
+    $CreatedInstallDir = $false
     try {
-        New-Item -ItemType Directory -Force -Path $InstallDir -ErrorAction Stop | Out-Null
-        Get-ChildItem -Force -Path $ExtractDir | Copy-Item -Destination $InstallDir -Recurse -Force -ErrorAction Stop
-        if ($BackupDir -and (Test-Path $BackupDir)) {
-            Remove-Item -Path $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $InstallDir | Out-Null
+        $CreatedInstallDir = $true
+        foreach ($item in (Get-ChildItem -Force -LiteralPath $ExtractDir)) {
+            Copy-Item -LiteralPath $item.FullName -Destination $InstallDir -Recurse -Force
+        }
+        $MarkerPath = Join-Path $InstallDir ".seu-reserve-install"
+        if (-not (Test-Path -LiteralPath $MarkerPath)) {
+            Set-Content -LiteralPath $MarkerPath -Value "seu-reserve" -Encoding UTF8
+        }
+        $ExePath = Join-Path $InstallDir "seu-reserve.exe"
+        if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+            throw "Installation verification failed: $ExePath not found."
         }
     } catch {
-        Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
-        if ($BackupDir -and (Test-Path $BackupDir)) {
-            Move-Item -Path $BackupDir -Destination $InstallDir -ErrorAction SilentlyContinue
+        try {
+            if ($CreatedInstallDir) {
+                Remove-Item -LiteralPath $InstallDir -Recurse -Force
+            }
+            if ($BackupDir) {
+                [System.IO.Directory]::Move($BackupDir, $InstallDir)
+            }
+        } catch {
+            throw "Installation rollback failed for '$InstallDir' (backup: '$BackupDir'): $($_.Exception.Message)"
         }
         throw
     }
-    $MarkerPath = Join-Path $InstallDir ".seu-reserve-install"
-    if (-not (Test-Path $MarkerPath)) {
-        Set-Content -Path $MarkerPath -Value "seu-reserve" -Encoding UTF8
+    if ($BackupDir) {
+        Remove-Item -LiteralPath $BackupDir -Recurse -Force
     }
 
     if (-not $NoModifyPath) {
@@ -129,15 +146,10 @@ try {
         }
     }
 
-    $ExePath = Join-Path $InstallDir "seu-reserve.exe"
-    if (-not (Test-Path $ExePath)) {
-        throw "Installation verification failed: $ExePath not found."
-    }
-
     Write-Host "Installed seu-reserve successfully!"
     Write-Host "Run: `"$ExePath`" --version"
 } finally {
-    if (Test-Path $TempDir) {
-        Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $TempDir) {
+        Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

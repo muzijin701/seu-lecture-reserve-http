@@ -4,7 +4,7 @@ status: accepted
 
 # 主会话事件预热与登录态失效标记
 
-[文档导航](../README.md) · [查询策略](../thread-query-strategy.md)
+[English](0017-main-prewarm-and-authentication-signal.en.md) · [文档导航](../README.md) · [查询策略](../thread-query-strategy.md)
 
 [ADR-0020](0020-head-keepalive-and-ten-second-budgets.md) 已更新开放前 HEAD 保活与统一十秒预算。本记录继续说明认证信号与恢复职责。
 

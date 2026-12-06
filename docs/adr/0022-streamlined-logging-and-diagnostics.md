@@ -4,7 +4,7 @@ status: accepted
 
 # 三层日志收敛、诊断瘦身与单份覆盖轮转
 
-[文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [状态与日志](../usage.md#状态与日志) · [Web 与部署](../web.md#本地数据与恢复)
+[English](0022-streamlined-logging-and-diagnostics.en.md) · [文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [状态与日志](../user-guide.md#状态与日志) · [Web 与部署](../web.md#本地数据与恢复)
 
 2026 年 12 月 1 日实测服务器运行残留发现：单账号活跃 `diagnostics.jsonl`（19.90 MB）中 **98.7%（19.65 MB）来自单一事件 `school_response`**（每轮把 8–12 KB 的 `queryActivityList.do` 等只读接口整包 JSON 重复追加写盘）；已轮转旧诊断文件亦占 8.84 MB（其中 99.7% 为同源只读响应）。同时，`events.log` 虽仍在写入，但管理台前端已不再使用 `snapshot['events']`，内容亦与终端输出／`runner.log` 完全重复；而 `runner.log` 缺少轮转上限，`diagnostics.jsonl` 的时间戳归档则会无限累积。经架构复核，将单账号本地日志收敛为清晰的三层结构。
 

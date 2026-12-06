@@ -1,6 +1,6 @@
 # 实战运行与开抢记录
 
-[文档导航](../README.md) · [当前验证状态](validation-status.md)
+[English](opening-runs.en.md) · [文档导航](../README.md) · [当前验证状态](validation-status.md)
 
 > 以下均属于各当时代码版本下的脱敏实战记录，供清理私有状态后查阅；当前行为与参数以[业务规则](../requirements.md)和[查询策略](../thread-query-strategy.md)为准。
 

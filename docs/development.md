@@ -1,6 +1,6 @@
 # 开发者指南
 
-[文档导航](README.md) · [项目约定](../AGENTS.md) · [领域指南](agents/domain.md)
+[English](development.en.md) · [文档导航](README.md) · [项目约定](../AGENTS.md) · [领域指南](agents/domain.md)
 
 ## 从源码运行
 

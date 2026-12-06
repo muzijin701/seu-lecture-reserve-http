@@ -4,7 +4,7 @@ status: accepted
 
 # 开放门槛与预约判断对齐学校前端
 
-[文档导航](../README.md) · [查询策略](../thread-query-strategy.md) · [业务规则](../requirements.md) · [11-08 实战](../acceptance/opening-runs.md#2026-11-08)
+[English](0018-opening-gate-and-reservation-signals.en.md) · [文档导航](../README.md) · [查询策略](../thread-query-strategy.md) · [业务规则](../requirements.md) · [11-08 实战](../acceptance/opening-runs.md#2026-11-08)
 
 2026 年 11 月 8 日，用户要求保留 `SFKSYY` 条件、并借鉴学校官方前端改进“是否预约”判断。当晚真实开抢给出了两个关键事实：`SFKSYY` 直到 **T+203.8 秒**才从 0 变 1，而两笔提交在 **T+0.13 秒**由本机 T+100 毫秒兜底成功；学校前端的“是否预约”只看 `YY_WID`（活动列表）或 `HD_WID`（我的活动）是否有值，取消只认 `FBZT == '-1'`，从不使用 `YYZT`。
 

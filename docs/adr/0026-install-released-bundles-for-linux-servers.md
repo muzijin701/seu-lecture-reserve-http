@@ -4,7 +4,7 @@ status: accepted
 
 # Linux 常驻部署使用独立发布包
 
-[文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [Linux 部署](../web.md#systemd-常驻) · [开发者指南](../development.md)
+[English](0026-install-released-bundles-for-linux-servers.en.md) · [文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [Linux 部署](../web.md#systemd-常驻) · [开发者指南](../development.md)
 
 此前 Linux 部署示例从 Git 工作区启动，更新时还需同步开发依赖。独立发布包已包含运行环境，日常使用和服务器部署统一面向已发布版本。两份 README 的安装入口提供发布包及其安装渠道，源码运行步骤由开发者指南维护。
 

@@ -4,7 +4,7 @@ status: accepted
 
 # 违约禁约停机、提交限流仅记录及慢抢期验证码热备
 
-[文档导航](../README.md) · [业务规则](../requirements.md) · [查询策略](../thread-query-strategy.md) · [12-01 实战](../acceptance/opening-runs.md#2026-12-01)
+[English](0021-submission-restriction-and-rate-limit.en.md) · [文档导航](../README.md) · [业务规则](../requirements.md) · [查询策略](../thread-query-strategy.md) · [12-01 实战](../acceptance/opening-runs.md#2026-12-01)
 
 2026 年 12 月 1 日 19:00 实盘中，账号因存在近期违约记录触发学校硬性拒单（`您有违约记录，30天内无法进行线上预约...`）。原客户端将其归为普通 `rejected`，导致 5.1 秒内对同一场次连续无效重投 9 次，随后在第 10–12 笔跨活动持续收到学校 `addReservation.do` 业务级限流（`请求过于频繁，请稍后重试`）；同时慢抢期在候选全部满额后仍按 30 秒轮换验证码。经设计评审，确认以下三项取舍。
 
