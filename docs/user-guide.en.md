@@ -10,13 +10,29 @@ When SMS verification is required, send the code and enter the 6-digit OTP in th
 
 A booking succeeds only when the response satisfies both `code=0` and `datas=1` (or their string equivalents). The Run Log shows a redacted `msg` for other replies, and the task continues on the next cycle. After a timeout or ambiguous response, the task also continues without sending an extra query to determine whether the submission succeeded. [State and recovery rules](requirements.en.md#state-and-recovery)
 
+## CLI options
+
+| Option | Description |
+| --- | --- |
+| `--help` / `-h` | Show usage and exit (read-only; creates or modifies nothing) |
+| `--version` / `-v` | Show app name and version and exit (read-only) |
+| `--paths` | Print program directory, data directory, config, and log paths and exit (read-only; works before first run and even if `config.json` is malformed) |
+| `--data-dir <path>` | Use an alternate data directory for this run (default `~/.seu-reserve/`); relative paths resolve from the current working directory; works with normal startup or `--paths` |
+| `--open` | Automatically open the launch link in the default browser in local mode |
+| `--hash-password` | Generate a `pbkdf2_sha256$` admin password hash locally without reading or writing config |
+
 ## Configuration
 
-The app stores all global settings in `config.json` in the **data directory**. It creates a default local-mode configuration on first launch if the file is missing. It validates field types and rejects unknown or duplicate keys. Legacy `.env` files, environment variables for app configuration, and legacy `state/` directories are unsupported.
+The app stores all global settings in `config.json` in the **data directory**. On first normal launch, it creates a `version: 2` default local-mode configuration if missing. It validates field types strictly and rejects unknown or duplicate keys. Legacy `.env` files, environment variables for app configuration, and legacy `state/` directories are unsupported.
+
+- **Legacy `version: 1`**: Validated on normal startup against the v1 schema, converted in memory to `version: 2`, validated, and atomically replaced in place (no backup file created).
+- **Current `version: 2`**: Validated and loaded without rewriting on startup.
+- **Unknown higher version (`> 2`)**: Fails closed without modifying the file and asks you to upgrade to a newer `seu-reserve` release.
+- **Read or validation failure**: Leaves the original file untouched and prints the file path, line/column or key name, and recovery steps; fix and retry, or rename it to back it up and restart to regenerate defaults without deleting the entire data directory.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "mode": "local",
   "host": "127.0.0.1",
   "port": 8080,
@@ -34,7 +50,7 @@ The app stores all global settings in `config.json` in the **data directory**. I
 
 | Field | Description | How to update |
 | --- | --- | --- |
-| `version` | Config schema version, fixed at `1` | Read-only |
+| `version` | Independent integer config schema version, currently `2` (decoupled from app version) | Read-only |
 | `mode` | `local` (default) or `server` | Edit `config.json`, restart |
 | `host` | Listen address (default `127.0.0.1`). `local` allows loopback only; for remote `server` access, set a LAN IP or `0.0.0.0` | Edit `config.json`, restart |
 | `port` | Listen port (default `8080`; auto-increments in `local` mode if busy) | Web "System Settings" or `config.json`, restart |
@@ -82,6 +98,9 @@ Restart the service after updating the code so the running process loads the new
 | --- | --- |
 | Console won't open | In local mode, open the `?token=...` URL printed in the terminal. If the preferred port is busy, the app tries the next available port. In server mode, use the actual LAN or VPN IP. Check that the service is running and that the port and admin configuration are correct |
 | `unknown_configuration_key` | Check the [configuration reference](#configuration) and remove the unknown or misspelled key from `config.json` |
+| `unsupported_config_version` | `config.json` uses a newer schema version than this release supports; the file was left untouched — upgrade to a newer `seu-reserve` release |
+| `invalid_data_directory` | Ensure the data directory (or `--data-dir` path) is a regular writable directory or has a writable regular parent, and is not a symlink or Windows reparse point |
+| `manager_already_running` | Another `seu-reserve` service already owns this data directory; use the running instance, or pass `--data-dir <path>` for an independent instance |
 | `local_mode_requires_loopback` | `local` mode only allows `127.0.0.1`, `localhost`, or `::1`; switch to `"mode": "server"` with `admins` for remote access |
 | `admin_configuration_invalid` | In `server` mode, `admins` in `config.json` must be non-empty and valid |
 | `state_invalid` | Back up the entire data directory. Check for an incompatible format, file corruption, or an account mismatch, then follow the [upgrade steps](web.en.md#updating-an-existing-deployment). Keep the files for recovery |
@@ -107,8 +126,8 @@ Per-account files live under `<data>/accounts/<id>/`. Use the **Run Log** in the
 | `config.json` | Global app settings (mode, host/port, fallback gateway, SMTP, admins) |
 | `task.json` | Account task state, last 50 run log entries, and confirmed bookings |
 | `task.lock` / `manager.lock` | Prevents duplicate account or service instances |
-| `runner.log` | Worker stdout/stderr log (rotates to `.prev` at 1 MiB on startup) |
-| `diagnostics.jsonl` | Per-account diagnostics and submission replies (rotates to `.prev` at 2 MiB on startup) |
+| `runner.log` | Worker stdout/stderr log (rotates atomically to a single `.prev` at 1 MiB during runtime) |
+| `diagnostics.jsonl` | Per-account diagnostics and submission replies (rotates atomically to a single `.prev` at 1 MiB during runtime) |
 | `device-fingerprint` / `trust-cookies.json` | Private device trust material. Keep cookies private because they are equivalent to login credentials |
 
 For developer-level event fields and live validation records, see [Development and packaging](development.en.md) and [Validation status](acceptance/validation-status.en.md).

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag (e.g. v0.1.1)"
+        description: "Existing release tag (e.g. v0.2.0)"
         required: true
         type: string
 
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   guard:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       commit: ${{ steps.version.outputs.commit }}
@@ -37,24 +37,39 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
           persist-credentials: false
 
-      - name: Verify tagged project version
+      - name: Verify tagged project version and __version__
         id: version
         shell: bash
         env:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          if [[ "$TAG" != "v$version" ]]; then
-            echo "::error::Release tag must match the version in tagged pyproject.toml"
-            exit 1
-          fi
+          python3 -c '
+          import os, tomllib
+          from seu_reserve import __version__
+          tag = os.environ["TAG"]
+          pyproject_version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          if pyproject_version != __version__:
+              raise SystemExit(
+                  f"::error::pyproject.toml ({pyproject_version}) does not match seu_reserve.__version__ ({__version__})"
+              )
+          if tag != f"v{pyproject_version}":
+              raise SystemExit(
+                  f"::error::Release tag ({tag}) must match version v{pyproject_version} in pyproject.toml"
+              )
+          '
           commit=$(git rev-parse HEAD)
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Verify bilingual release notes
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: python3 scripts/extract_release_notes.py "$TAG" >/dev/null
 
       - name: Reject an already published release
         shell: bash
@@ -75,11 +90,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2022
             target: windows-x86_64
             extension: zip
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: linux-x86_64
+            extension: tar.gz
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
             extension: tar.gz
           - os: macos-15
             target: macos-arm64
@@ -88,7 +106,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ needs.guard.outputs.tag }}
           persist-credentials: false
@@ -100,7 +118,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: "3.12"
 
@@ -119,7 +137,7 @@ jobs:
         run: uv run --locked python -m scripts.check_release smoke
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
           if-no-files-found: error
@@ -129,14 +147,14 @@ jobs:
 
   publish:
     needs: [guard, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write
       attestations: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/tags/${{ needs.guard.outputs.tag }}
           persist-credentials: false
@@ -148,7 +166,7 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "$TAG_COMMIT"
 
       - name: Check out bilingual changelogs and extractor
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.workflow_sha }}
           path: release-source
@@ -162,7 +180,7 @@ jobs:
             "$TAG" --output release-notes.md
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-artifacts
 
@@ -170,7 +188,7 @@ jobs:
         run: python3 -m scripts.check_release collect release-artifacts release-files
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: release-files/*
 

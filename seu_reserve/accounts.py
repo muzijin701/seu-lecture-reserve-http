@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .app import DEFAULT_CATEGORIES, Settings
 from .mail import Mailer
-from .state import Task, open_nofollow, read_json
+from .state import Task, ensure_private_dir, open_nofollow, read_json
 
 MAIL_KEYS = ('SMTP_HOST', 'SMTP_PORT', 'SMTP_USERNAME', 'SMTP_PASSWORD', 'MAIL_FROM', 'MAIL_TO')
 
@@ -110,9 +110,9 @@ def public_account(account: Mapping[str, Any]) -> dict[str, Any]:
 class Accounts:
     def __init__(self, root: Path):
         self.root = root.resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.root)
         self.directory = self.root / 'accounts'
-        self.directory.mkdir(exist_ok=True)
+        ensure_private_dir(self.directory)
         self.path = self.root / 'accounts.sqlite3'
         fd = open_nofollow(self.path, os.O_CREAT | os.O_RDWR)
         os.close(fd)

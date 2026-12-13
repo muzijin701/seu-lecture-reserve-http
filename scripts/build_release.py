@@ -63,9 +63,9 @@ def _validate_output(staged: Path, bundle_name: str, filename: str, license_byte
         executable = 'seu-reserve'
     names = [name.rstrip('/') for name in names]
     if (names.count(executable) != 1 or names.count('LICENSE') != 1
-            or names.count('data') != 1 or any(name.startswith('data/') for name in names)
+            or 'data' in names or any(name.startswith('data/') for name in names)
             or actual_license != license_bytes):
-        raise ValueError('Release archive must contain the executable, the project license and empty data/')
+        raise ValueError('Release archive must contain the executable and project license, and must not bundle data/')
 
 
 def _reject_unsafe_path(path: Path, info: os.stat_result) -> None:
@@ -83,22 +83,6 @@ def _check_old_output(final: Path) -> bool:
     _reject_unsafe_path(final, info)
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError(f'Build output path is not an ordinary directory: {final}')
-
-    def check_data(data: Path) -> None:
-        try:
-            data_info = data.lstat()
-        except FileNotFoundError:
-            return
-        _reject_unsafe_path(data, data_info)
-        if not stat.S_ISDIR(data_info.st_mode) or any(data.iterdir()):
-            raise ValueError(f'Cannot replace dist while portable data exists at {data}; move it out first')
-
-    check_data(final / 'data')
-    for entry in final.iterdir():
-        entry_info = entry.lstat()
-        _reject_unsafe_path(entry, entry_info)
-        if stat.S_ISDIR(entry_info.st_mode) and entry.name != 'data':
-            check_data(entry / 'data')
     return True
 
 
@@ -250,13 +234,10 @@ coll = COLLECT(
     (bundle_dir / '.seu-reserve-install').write_text(f'seu-reserve {version}\n', encoding='utf-8')
     license_path = ROOT / 'LICENSE'
     shutil.copyfile(license_path, bundle_dir / 'LICENSE')
-    # Ship an empty portable data/ folder so unpacked release archives run in portable mode by default.
-    (bundle_dir / 'data').mkdir(exist_ok=True)
 
     if platform.system() == 'Windows':
         archive_path = output / f'{bundle_name}.zip'
         with zipfile.ZipFile(archive_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(zipfile.ZipInfo('data/'), '')
             for item in sorted(bundle_dir.rglob('*')):
                 if item.is_file():
                     zf.write(item, arcname=item.relative_to(bundle_dir).as_posix())

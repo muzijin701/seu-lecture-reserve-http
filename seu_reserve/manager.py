@@ -20,11 +20,11 @@ from .accounts import MAIL_KEYS, AccountInput, Accounts, account_environ, accoun
 from .app import run
 from .client import BUSINESS_RESPONSE_ENDPOINTS
 from .mail import Mailer, mail_failure_reason
-from .runtime import rotate_log
-from .state import (Task, current_error_active, hold_checkpoint, lock_file, open_nofollow,
-                    read_json, task_running)
+from .runtime import LOG_MAX_BYTES, RotatingLogStream
+from .state import (Task, current_error_active, ensure_private_dir, hold_checkpoint, lock_file,
+                    open_nofollow, read_json, task_running)
 
-RUNNER_LOG_MAX_BYTES = 1 * 1024 * 1024
+RUNNER_LOG_MAX_BYTES = LOG_MAX_BYTES
 FATAL_ERRORS = {'authentication_rejected', 'credentials_missing', 'configuration_or_state_invalid',
                 'state_invalid', 'account_already_running', 'mail_configuration_invalid', 'ocr_unavailable',
                 'unexpected_origin', 'violation_restricted'}
@@ -34,7 +34,7 @@ def worker_main(account: dict[str, Any], root: str, shared: dict[str, str],
                 commands: Any, updates: Any, stopped: Any) -> None:
     """Only primitive configuration crosses spawn; sessions and OCR are created here."""
     directory = Path(root) / 'accounts' / account['id']
-    directory.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(directory)
 
     def interrupted(*args: Any) -> None:
         raise KeyboardInterrupt
@@ -57,9 +57,8 @@ def worker_main(account: dict[str, Any], root: str, shared: dict[str, str],
 
     result, reason = 1, 'unexpected_failure'
     try:
-        rotate_log(directory / 'runner.log', RUNNER_LOG_MAX_BYTES)
-        fd = open_nofollow(directory / 'runner.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-        with os.fdopen(fd, 'a') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        with (RotatingLogStream(directory / 'runner.log', max_bytes=RUNNER_LOG_MAX_BYTES) as output,
+              contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):
             environ = account_environ(account, shared)
             try:
                 checkpoint = Task(directory, account['username'])

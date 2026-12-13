@@ -402,3 +402,116 @@ def test_rate_limited_read_is_an_ordinary_failure_without_a_persisted_wait(tmp_p
     assert 'cooldowns' not in saved and 'pending' not in saved and 'holds' not in saved
     errors = [entry for entry in saved['run_log'] if entry['kind'] == 'request_error']
     assert any(entry.get('http_status') == 429 for entry in errors)
+
+
+def test_open_nofollow_defaults_to_0600_and_log_limits_are_1_mib():
+    import inspect
+    from seu_reserve.app import DIAGNOSTICS_MAX_BYTES
+    from seu_reserve.manager import RUNNER_LOG_MAX_BYTES
+    from seu_reserve.runtime import LOG_MAX_BYTES
+
+    sig = inspect.signature(open_nofollow)
+    assert sig.parameters['mode'].default == 0o600
+    assert LOG_MAX_BYTES == 1 * 1024 * 1024
+    assert DIAGNOSTICS_MAX_BYTES == 1 * 1024 * 1024
+    assert RUNNER_LOG_MAX_BYTES == 1 * 1024 * 1024
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX permission bits test')
+def test_private_permissions_created_and_tightened_without_following_symlinks(tmp_path):
+    import stat as stat_mod
+    from seu_reserve.state import ensure_private_dir, tighten_data_dir_permissions
+
+    root = tmp_path / 'data'
+    ensure_private_dir(root)
+    assert stat_mod.S_IMODE(root.stat().st_mode) == 0o700
+
+    # Broaden permissions on root, config, db, account dir, and sensitive files.
+    account_dir = root / 'accounts' / ('a' * 32)
+    account_dir.mkdir(parents=True)
+    os.chmod(root, 0o755)
+    os.chmod(root / 'accounts', 0o755)
+    os.chmod(account_dir, 0o755)
+
+    outside = tmp_path / 'outside-secret.txt'
+    outside.write_text('outside', encoding='utf-8')
+    os.chmod(outside, 0o644)
+
+    sensitive_files = [
+        root / 'config.json',
+        root / 'accounts.sqlite3',
+        account_dir / 'task.json',
+        account_dir / FINGERPRINT_FILE,
+        account_dir / TRUST_COOKIES_FILE,
+        account_dir / 'runner.log',
+        account_dir / 'diagnostics.jsonl',
+    ]
+    for f in sensitive_files:
+        f.write_text('x', encoding='utf-8')
+        os.chmod(f, 0o644)
+    # Place a symlink for runner.log.prev pointing outside; tightening must never chmod target.
+    (account_dir / 'runner.log.prev').symlink_to(outside)
+
+    tighten_data_dir_permissions(root)
+
+    assert stat_mod.S_IMODE(root.stat().st_mode) == 0o700
+    assert stat_mod.S_IMODE((root / 'accounts').stat().st_mode) == 0o700
+    assert stat_mod.S_IMODE(account_dir.stat().st_mode) == 0o700
+    for f in sensitive_files:
+        assert stat_mod.S_IMODE(f.stat().st_mode) == 0o600
+    assert stat_mod.S_IMODE(outside.stat().st_mode) == 0o644
+
+    # Newly opened file via open_nofollow uses 0o600.
+    created = account_dir / 'fresh.log'
+    fd = open_nofollow(created, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    os.close(fd)
+    assert stat_mod.S_IMODE(created.stat().st_mode) == 0o600
+
+
+def test_local_logs_and_rotating_stream_rotate_during_runtime_and_reject_reparse_points(tmp_path, monkeypatch):
+    import stat as stat_mod
+    from pathlib import Path
+    from types import SimpleNamespace
+    from seu_reserve.runtime import LocalLogs, RotatingLogStream, rotate_log
+
+    # LocalLogs runtime rotation into single .prev backup.
+    logs = LocalLogs(tmp_path, max_bytes=40)
+    try:
+        logs.append('diagnostics.jsonl', '{"seq":1,"pad":"aaaaaaaaaa"}')
+        logs.append('diagnostics.jsonl', '{"seq":2,"pad":"bbbbbbbbbb"}')
+        logs.append('diagnostics.jsonl', '{"seq":3,"pad":"cccccccccc"}')
+    finally:
+        logs.close()
+    active = (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8')
+    prev = (tmp_path / 'diagnostics.jsonl.prev').read_text(encoding='utf-8')
+    assert '"seq":3' in active
+    assert '"seq":2' in prev
+    assert '"seq":1' not in prev
+
+    # RotatingLogStream runtime rotation preserves complete lines across print() calls.
+    runner = tmp_path / 'runner.log'
+    with RotatingLogStream(runner, max_bytes=20) as stream:
+        print('first-line-12345', file=stream)
+        print('second-line-1234', file=stream)
+        print('third-line-12345', file=stream)
+    assert runner.read_text(encoding='utf-8') == 'third-line-12345\n'
+    assert (tmp_path / 'runner.log.prev').read_text(encoding='utf-8') == 'second-line-1234\n'
+
+    # Reparse points on active log or .prev must be rejected by rotate_log.
+    target = tmp_path / 'reparse.log'
+    target.write_text('x' * 100, encoding='utf-8')
+    real_lstat = Path.lstat
+
+    def fake_lstat(path):
+        info = real_lstat(path)
+        if path == target:
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_size=info.st_size,
+                st_file_attributes=stat_mod.FILE_ATTRIBUTE_REPARSE_POINT,
+            )
+        return info
+
+    monkeypatch.setattr(Path, 'lstat', fake_lstat)
+    assert rotate_log(target, limit=10) is False
+    assert target.exists() and not (tmp_path / 'reparse.log.prev').exists()

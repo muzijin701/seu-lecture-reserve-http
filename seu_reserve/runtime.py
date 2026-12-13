@@ -11,9 +11,10 @@ from queue import SimpleQueue
 from typing import TextIO
 
 from .client import AuthenticationExpired, AuthenticationRejected, BusinessRejected
-from .state import open_nofollow
+from .state import is_unsafe_link, open_nofollow, replace_with_retry
 
 EVENT_ATTEMPTS = 3
+LOG_MAX_BYTES = 1 * 1024 * 1024
 
 
 class WorkSignal:
@@ -342,52 +343,170 @@ class CaptchaSupply:
         self._thread.join()
 
 
-def rotate_log(path: Path, limit: int) -> None:
-    """Replace a single ``.prev`` backup at startup when an append-only log exceeds ``limit``."""
+def _rotate_file(path: Path) -> bool:
+    """Atomically replace ``path`` into ``<name>.prev``, rejecting symlinks and reparse points."""
     try:
         info = path.lstat()
     except OSError:
-        return
-    if stat.S_ISLNK(info.st_mode) or info.st_size <= limit:
-        return
+        return False
+    if is_unsafe_link(info) or not stat.S_ISREG(info.st_mode):
+        return False
     prev = path.with_name(path.name + '.prev')
     try:
-        if stat.S_ISLNK(prev.lstat().st_mode):
-            return
-    except OSError:
+        prev_info = prev.lstat()
+    except FileNotFoundError:
         pass
+    except OSError:
+        return False
+    else:
+        if is_unsafe_link(prev_info) or not stat.S_ISREG(prev_info.st_mode):
+            return False
     try:
-        os.replace(path, prev)
+        replace_with_retry(str(path), prev)
+        return True
     except OSError:
-        pass
+        return False
+
+
+def rotate_log(path: Path, limit: int = LOG_MAX_BYTES) -> bool:
+    """Replace a single ``.prev`` backup when an append-only log reaches ``limit`` bytes."""
+    if limit <= 0:
+        return False
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if is_unsafe_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size < limit:
+        return False
+    return _rotate_file(path)
+
+
+class RotatingLogStream:
+    """Thread-safe text stream that rotates to a single ``.prev`` backup at runtime."""
+
+    def __init__(self, path: Path, *, max_bytes: int = LOG_MAX_BYTES):
+        self._path = path
+        self._max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._closed = False
+        self._at_line_start = True
+        self._stream: TextIO | None = None
+        rotate_log(self._path, self._max_bytes)
+        self._stream = self._open_stream()
+
+    def _open_stream(self) -> TextIO:
+        fd = open_nofollow(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        try:
+            return os.fdopen(fd, 'a', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def write(self, text: str) -> int:
+        if not text:
+            return 0
+        incoming = len(text.encode('utf-8', errors='replace'))
+        with self._lock:
+            if self._closed:
+                return 0
+            stream = self._stream
+            if stream is not None and self._max_bytes > 0:
+                current_size = os.fstat(stream.fileno()).st_size
+                should_rotate = current_size > 0 and (
+                    (self._at_line_start and (current_size >= self._max_bytes
+                                              or current_size + incoming > self._max_bytes))
+                    or (text != '\n' and current_size >= max(self._max_bytes * 2, 64 * 1024))
+                )
+                if should_rotate:
+                    stream.flush()
+                    stream.close()
+                    self._stream = None
+                    stream = None
+                    _rotate_file(self._path)
+            if stream is None:
+                stream = self._open_stream()
+                self._stream = stream
+            written = stream.write(text)
+            stream.flush()
+            self._at_line_start = text.endswith('\n')
+            return written
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._stream is not None and not self._closed:
+                self._stream.flush()
+
+    def isatty(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            stream, self._stream = self._stream, None
+            if stream is not None:
+                stream.close()
+
+    def __enter__(self) -> 'RotatingLogStream':
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
 
 class LocalLogs:
-    """Keep safely opened descriptors; flush each line and serialize writes and shutdown."""
+    """Keep safely opened descriptors; rotate at runtime, flush each line, and serialize writes."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, max_bytes: int = LOG_MAX_BYTES):
         self._directory = directory
+        self._max_bytes = max_bytes
         self._files: dict[str, TextIO] = {}
         self._lock = threading.Lock()
         self._closed = False
 
+    def _open_stream(self, path: Path) -> TextIO:
+        fd = open_nofollow(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        try:
+            return os.fdopen(fd, 'a', encoding='utf-8')
+        except BaseException:
+            os.close(fd)
+            raise
+
     def append(self, name: str, line: str) -> None:
         if name != 'diagnostics.jsonl':
             raise ValueError('invalid_log_name')
+        payload = line + '\n'
+        incoming = len(payload.encode('utf-8'))
+        path = self._directory / name
         with self._lock:
             if self._closed:
                 return
             stream = self._files.get(name)
             try:
+                if stream is not None and self._max_bytes > 0:
+                    current_size = os.fstat(stream.fileno()).st_size
+                    if current_size > 0 and (current_size >= self._max_bytes
+                                             or current_size + incoming > self._max_bytes):
+                        stream.flush()
+                        stream.close()
+                        self._files.pop(name, None)
+                        stream = None
+                        _rotate_file(path)
                 if stream is None:
-                    fd = open_nofollow(self._directory / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-                    try:
-                        stream = os.fdopen(fd, 'a', encoding='utf-8')
-                    except BaseException:
-                        os.close(fd)
-                        raise
+                    if self._max_bytes > 0:
+                        try:
+                            info = path.lstat()
+                        except OSError:
+                            info = None
+                        if (info is not None and not is_unsafe_link(info)
+                                and stat.S_ISREG(info.st_mode) and info.st_size > 0
+                                and (info.st_size >= self._max_bytes
+                                     or info.st_size + incoming > self._max_bytes)):
+                            _rotate_file(path)
+                    stream = self._open_stream(path)
                     self._files[name] = stream
-                stream.write(line + '\n')
+                stream.write(payload)
                 stream.flush()
             except OSError:
                 failed = self._files.pop(name, None)

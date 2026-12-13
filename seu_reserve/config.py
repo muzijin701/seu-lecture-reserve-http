@@ -1,4 +1,4 @@
-"""Standardized data directory resolution and single-source JSON configuration."""
+"""Standardized single user data directory resolution and versioned JSON configuration."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import secrets
 import stat
 import sys
 import threading
-from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Literal
@@ -18,9 +17,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from .admin import validate_admin_mapping
 from .mail import Mailer
-from .state import open_nofollow, replace_with_retry
+from .state import ensure_private_dir, is_unsafe_link, open_nofollow, replace_with_retry
 
-CONFIG_VERSION: Literal[1] = 1
+LEGACY_CONFIG_VERSION: Literal[1] = 1
+CONFIG_VERSION: Literal[2] = 2
 CONFIG_FILENAME = 'config.json'
 APP_DIR_NAME = 'seu-reserve'
 DEFAULT_VPN_IP = '121.249.14.2'
@@ -29,12 +29,16 @@ DEFAULT_SMTP_PORT = 465
 
 TOP_LEVEL_KEYS = frozenset({'version', 'mode', 'host', 'port', 'vpn_ip', 'smtp', 'admins'})
 SMTP_KEYS = frozenset({'host', 'port', 'username', 'password', 'mail_from'})
+_MACOS_SYSTEM_ROOT_SYMLINKS = frozenset({'/var', '/tmp', '/etc'})
 
 
-@dataclass(frozen=True)
-class DataLocation:
-    root: Path
-    source: Literal['portable', 'home']
+class ConfigError(ValueError):
+    """Configuration error carrying a safe code (``str(exc)``) and sanitized guidance."""
+
+    def __init__(self, reason: str, detail: str = ''):
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail
 
 
 def is_loopback_host(host: str) -> bool:
@@ -62,53 +66,141 @@ def _dir_writable(path: Path) -> bool:
         return False
 
 
-def is_unsafe_link(info: os.stat_result) -> bool:
-    """Identify symlinks and Windows reparse points from an lstat result."""
-    return (stat.S_ISLNK(info.st_mode)
-            or bool(getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
-
-
 def _require_writable_dir(path: Path, info: os.stat_result) -> None:
     if is_unsafe_link(info) or not stat.S_ISDIR(info.st_mode) or not _dir_writable(path):
         raise ValueError('invalid_data_directory')
 
 
-def resolve_data_dir(*, executable: Path | None = None, frozen: bool | None = None,
-                     home: Path | None = None,
-                     project_root: Path | None = None) -> DataLocation:
-    """Use portable data when its entry exists, or use the user's data directory."""
+def resolve_program_dir(*, executable: Path | None = None, frozen: bool | None = None) -> Path:
+    """Return the active program directory without touching the filesystem."""
     is_frozen = bool(getattr(sys, 'frozen', False)) if frozen is None else frozen
-    try:
-        if is_frozen:
-            base = (Path(executable) if executable is not None else Path(sys.executable)).resolve().parent
-            use_portable = True
-        else:
-            base = (project_root.resolve() if project_root is not None
-                    else Path(__file__).resolve().parent.parent)
-            installed = any(part.casefold() in {'site-packages', 'dist-packages'} for part in base.parts)
-            use_portable = not installed and (project_root is not None or (base / 'pyproject.toml').is_file())
+    if is_frozen:
+        return (Path(executable) if executable is not None else Path(sys.executable)).resolve().parent
+    return Path(__file__).resolve().parent.parent
 
-        if use_portable:
-            portable = base / 'data'
-            try:
-                info = portable.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                _require_writable_dir(portable, info)
-                return DataLocation(portable.resolve(), 'portable')
 
-        home_dir = home if home is not None else Path.home()
-        home_candidate = home_dir / f'.{APP_DIR_NAME}'
+def _expand_user_path(raw: str, *, home: Path | None = None) -> Path:
+    if raw == '~':
+        return home if home is not None else Path.home()
+    if raw.startswith(('~/', '~\\')):
+        base = home if home is not None else Path.home()
+        return base / raw[2:]
+    return Path(os.path.expanduser(raw))
+
+
+def _canonical_without_creating(candidate: Path) -> Path:
+    """Resolve existing non-link ancestors while keeping non-existent tail segments untouched."""
+    current = candidate
+    tail: list[str] = []
+    while True:
         try:
-            info = home_candidate.lstat()
+            info = current.lstat()
         except FileNotFoundError:
-            _require_writable_dir(home_dir, home_dir.lstat())
-        else:
-            _require_writable_dir(home_candidate, info)
-        return DataLocation(home_candidate.resolve(), 'home')
+            parent = current.parent
+            if parent == current:
+                return candidate
+            tail.append(current.name)
+            current = parent
+            continue
+        except OSError:
+            return candidate
+        if is_unsafe_link(info):
+            return candidate
+        resolved = current.resolve()
+        return resolved.joinpath(*reversed(tail)) if tail else resolved
+
+
+def _check_existing_ancestors_safe(path: Path) -> None:
+    """Reject symlinks and Windows reparse points on existing ancestor directories."""
+    ancestors: list[Path] = []
+    current = path.parent
+    while current != current.parent:
+        ancestors.append(current)
+        current = current.parent
+    for ancestor in reversed(ancestors):
+        if sys.platform == 'darwin' and str(ancestor) in _MACOS_SYSTEM_ROOT_SYMLINKS:
+            continue
+        try:
+            info = ancestor.lstat()
+        except FileNotFoundError:
+            break
+        if is_unsafe_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError('invalid_data_directory')
+
+
+def resolve_data_dir(
+    data_dir: str | Path | None = None,
+    *,
+    home: Path | None = None,
+    cwd: Path | None = None,
+    validate_writable: bool = True,
+) -> Path:
+    """Resolve the single active data directory (default ``~/.seu-reserve/`` or ``--data-dir``).
+
+    When ``validate_writable`` is False (for read-only queries such as ``--paths``), no
+    directories or write-probe files are created.
+    """
+    try:
+        if data_dir is None:
+            home_dir = home if home is not None else Path.home()
+            candidate = Path(os.path.abspath(home_dir / f'.{APP_DIR_NAME}'))
+            if not validate_writable:
+                return _canonical_without_creating(candidate)
+            home_info = home_dir.lstat()
+            if is_unsafe_link(home_info) or not stat.S_ISDIR(home_info.st_mode):
+                raise ValueError('invalid_data_directory')
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                _require_writable_dir(home_dir, home_info)
+                return home_dir.resolve() / f'.{APP_DIR_NAME}'
+            _require_writable_dir(candidate, info)
+            return candidate.resolve()
+
+        raw_text = str(data_dir).strip()
+        if not raw_text:
+            raise ValueError('invalid_data_directory')
+        expanded = _expand_user_path(raw_text, home=home)
+        base_cwd = cwd if cwd is not None else Path.cwd()
+        raw_path = expanded if expanded.is_absolute() else (base_cwd / expanded)
+        candidate = Path(os.path.abspath(raw_path))
+        if not validate_writable:
+            return _canonical_without_creating(candidate)
+
+        _check_existing_ancestors_safe(candidate)
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            current = candidate.parent
+            tail = [candidate.name]
+            while True:
+                try:
+                    parent_info = current.lstat()
+                except FileNotFoundError:
+                    next_parent = current.parent
+                    if next_parent == current:
+                        raise ValueError('invalid_data_directory') from None
+                    tail.append(current.name)
+                    current = next_parent
+                    continue
+                _require_writable_dir(current, parent_info)
+                return current.resolve().joinpath(*reversed(tail))
+        _require_writable_dir(candidate, info)
+        return candidate.resolve()
+    except ValueError:
+        raise
     except (OSError, RuntimeError):
         raise ValueError('invalid_data_directory') from None
+
+
+def is_outside_home(path: Path, *, home: Path | None = None) -> bool:
+    """Return True when ``path`` lies outside the active user's home directory."""
+    try:
+        home_dir = Path(os.path.normcase(str((home if home is not None else Path.home()).resolve())))
+        target = Path(os.path.normcase(str(path.resolve())))
+        return not target.is_relative_to(home_dir)
+    except (OSError, RuntimeError):
+        return True
 
 
 def _clean_single_line(value: str) -> str:
@@ -157,9 +249,8 @@ class SettingsInput(BaseModel):
         return cleaned
 
 
-class AppConfig(BaseModel):
+class _BaseAppConfig(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-    version: Literal[1] = CONFIG_VERSION
     mode: Literal['local', 'server'] = 'local'
     host: str = Field(default='127.0.0.1', max_length=255)
     port: int = Field(default=DEFAULT_PORT, ge=1, le=65535)
@@ -184,7 +275,7 @@ class AppConfig(BaseModel):
         return _clean_single_line(value)
 
     @model_validator(mode='after')
-    def enforce_mode_invariants(self) -> 'AppConfig':
+    def enforce_mode_invariants(self) -> '_BaseAppConfig':
         if not self.host:
             self.host = '127.0.0.1' if self.mode == 'local' else '0.0.0.0'
         if self.mode == 'local':
@@ -213,69 +304,186 @@ class AppConfig(BaseModel):
         return result
 
 
-def _parse_config_bytes(raw: bytes) -> AppConfig:
+class LegacyAppConfigV1(_BaseAppConfig):
+    version: Literal[1] = LEGACY_CONFIG_VERSION
+
+
+class AppConfig(_BaseAppConfig):
+    version: Literal[2] = CONFIG_VERSION
+
+
+def _recovery_hint(path: Path | None) -> str:
+    prefix = f'配置文件：{path}\n' if path is not None else ''
+    return (
+        f'{prefix}原文件未修改。请修复该文件后重试；如需重新生成默认配置，'
+        '可先将其改名备份再重启，无需删除整个数据目录。'
+    )
+
+
+def _validation_error(exc: ValidationError, *, path: Path | None) -> ConfigError:
+    reason = 'configuration_or_state_invalid'
+    key_name = ''
+    for err in exc.errors():
+        loc = err.get('loc', ())
+        if loc and not key_name:
+            key_name = '.'.join(str(part) for part in loc)
+        if 'port' in loc:
+            reason = 'invalid_port'
+            break
+        if 'vpn_ip' in loc:
+            reason = 'invalid_vpn_ip'
+            break
+        if 'admins' in loc:
+            reason = 'admin_configuration_invalid'
+            break
+        msg = str(err.get('msg', ''))
+        matched = False
+        for candidate in ('local_mode_requires_loopback', 'admin_configuration_invalid',
+                          'invalid_vpn_ip', 'invalid_port'):
+            if candidate in msg:
+                reason = candidate
+                matched = True
+                break
+        if matched:
+            break
+    where = f'字段 "{key_name}" 无效。' if key_name else '配置项校验失败。'
+    return ConfigError(reason, f'{where}\n{_recovery_hint(path)}')
+
+
+def _parse_config_bytes(raw: bytes, *, path: Path | None = None) -> tuple[AppConfig, bool]:
+    """Parse and validate ``config.json`` bytes; return ``(config, needs_v1_upgrade)``."""
+    duplicate_key: list[str] = []
+
     def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in items:
             if key in result:
-                raise ValueError('configuration_or_state_invalid')
+                duplicate_key.append(key)
+                raise ValueError('duplicate_key')
             result[key] = value
         return result
 
     try:
-        parsed = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise ValueError('configuration_or_state_invalid') from None
-    if not isinstance(parsed, dict):
-        raise ValueError('configuration_or_state_invalid')
-    if set(parsed) - TOP_LEVEL_KEYS:
-        raise ValueError('unknown_configuration_key')
-    smtp_raw = parsed.get('smtp')
-    if isinstance(smtp_raw, dict) and (set(smtp_raw) - SMTP_KEYS):
-        raise ValueError('unknown_configuration_key')
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ConfigError(
+            'configuration_or_state_invalid',
+            f'配置文件不是有效的 UTF-8 文本。\n{_recovery_hint(path)}',
+        ) from None
+
     try:
-        return AppConfig.model_validate(parsed)
+        parsed = json.loads(text, object_pairs_hook=unique)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(
+            'configuration_or_state_invalid',
+            f'JSON 语法错误（第 {exc.lineno} 行，第 {exc.colno} 列）。\n{_recovery_hint(path)}',
+        ) from None
+    except ValueError:
+        dup = duplicate_key[0] if duplicate_key else ''
+        where = f'检测到重复键 "{dup}"。' if dup else '检测到重复键。'
+        raise ConfigError(
+            'configuration_or_state_invalid',
+            f'{where}\n{_recovery_hint(path)}',
+        ) from None
+
+    if not isinstance(parsed, dict):
+        raise ConfigError(
+            'configuration_or_state_invalid',
+            f'配置根节点必须是 JSON 对象。\n{_recovery_hint(path)}',
+        )
+
+    version = parsed.get('version')
+    if type(version) is not int:
+        raise ConfigError(
+            'configuration_or_state_invalid',
+            f'字段 "version" 必须为整数（当前支持 {LEGACY_CONFIG_VERSION} 或 {CONFIG_VERSION}）。\n{_recovery_hint(path)}',
+        )
+    if version > CONFIG_VERSION:
+        prefix = f'配置文件：{path}\n' if path is not None else ''
+        raise ConfigError(
+            'unsupported_config_version',
+            f'配置格式版本为 {version}，高于当前程序支持的最高版本 {CONFIG_VERSION}。'
+            f'\n{prefix}原文件未修改，请升级到更新版本的 seu-reserve 后再启动。',
+        )
+    if version not in (LEGACY_CONFIG_VERSION, CONFIG_VERSION):
+        raise ConfigError(
+            'configuration_or_state_invalid',
+            f'字段 "version" 的值 {version} 不受支持。\n{_recovery_hint(path)}',
+        )
+
+    unknown_top = sorted(set(parsed) - TOP_LEVEL_KEYS)
+    if unknown_top:
+        names = ', '.join(unknown_top)
+        raise ConfigError(
+            'unknown_configuration_key',
+            f'包含未知配置字段：{names}。\n{_recovery_hint(path)}',
+        )
+    smtp_raw = parsed.get('smtp')
+    if isinstance(smtp_raw, dict):
+        unknown_smtp = sorted(set(smtp_raw) - SMTP_KEYS)
+        if unknown_smtp:
+            names = ', '.join(f'smtp.{k}' for k in unknown_smtp)
+            raise ConfigError(
+                'unknown_configuration_key',
+                f'包含未知配置字段：{names}。\n{_recovery_hint(path)}',
+            )
+
+    if version == LEGACY_CONFIG_VERSION:
+        try:
+            legacy = LegacyAppConfigV1.model_validate(parsed)
+        except ValidationError as exc:
+            raise _validation_error(exc, path=path) from None
+        upgraded_data = legacy.model_dump()
+        upgraded_data['version'] = CONFIG_VERSION
+        try:
+            upgraded = AppConfig.model_validate(upgraded_data)
+        except ValidationError as exc:
+            raise _validation_error(exc, path=path) from None
+        return upgraded, True
+
+    try:
+        return AppConfig.model_validate(parsed), False
     except ValidationError as exc:
-        for err in exc.errors():
-            loc = err.get('loc', ())
-            if 'port' in loc:
-                raise ValueError('invalid_port') from None
-            if 'vpn_ip' in loc:
-                raise ValueError('invalid_vpn_ip') from None
-            if 'admins' in loc:
-                raise ValueError('admin_configuration_invalid') from None
-            msg = str(err.get('msg', ''))
-            for reason in ('local_mode_requires_loopback', 'admin_configuration_invalid',
-                           'invalid_vpn_ip', 'invalid_port'):
-                if reason in msg:
-                    raise ValueError(reason) from None
-        raise ValueError('configuration_or_state_invalid') from None
+        raise _validation_error(exc, path=path) from None
+
+
+def _reject_unsafe_config_path(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise ConfigError('unsafe_state_directory', f'无法检查配置文件：{path}') from None
+    if is_unsafe_link(info) or not stat.S_ISREG(info.st_mode):
+        raise ConfigError('unsafe_state_directory', f'配置文件不能是符号链接或非普通文件：{path}')
 
 
 class ConfigStore:
     """Thread-safe atomic manager for ``config.json`` in a resolved data directory."""
 
-    def __init__(self, location: DataLocation):
-        self.location = location
-        self.path = location.root / CONFIG_FILENAME
+    def __init__(self, root: Path):
+        self.root = root
+        self.path = root / CONFIG_FILENAME
         self._lock = threading.Lock()
 
-    def _read_locked(self) -> tuple[AppConfig, str]:
-        if self.path.is_symlink() or self.path.is_junction():
-            raise ValueError('unsafe_state_directory')
+    def _read_locked(self) -> tuple[AppConfig, str, bool]:
+        _reject_unsafe_config_path(self.path)
         try:
             fd = open_nofollow(self.path, os.O_RDONLY)
         except FileNotFoundError:
             raise
         except OSError:
-            raise ValueError('configuration_or_state_invalid') from None
+            raise ConfigError(
+                'configuration_or_state_invalid',
+                f'无法读取配置文件。\n{_recovery_hint(self.path)}',
+            ) from None
         with os.fdopen(fd, 'rb') as source:
             raw = source.read()
-        config = _parse_config_bytes(raw)
-        return config, hashlib.sha256(raw).hexdigest()
+        config, needs_upgrade = _parse_config_bytes(raw, path=self.path)
+        return config, hashlib.sha256(raw).hexdigest(), needs_upgrade
 
     def _write_locked(self, config: AppConfig) -> str:
-        self.location.root.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.root)
         data = (json.dumps(config.model_dump(), indent=2, ensure_ascii=False) + '\n').encode('utf-8')
         temp_path = self.path.with_name(f'.{CONFIG_FILENAME}.{os.getpid()}.{secrets.token_hex(6)}.tmp')
         fd = open_nofollow(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
@@ -284,8 +492,7 @@ class ConfigStore:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-            if self.path.is_symlink() or self.path.is_junction():
-                raise ValueError('unsafe_state_directory')
+            _reject_unsafe_config_path(self.path)
             replace_with_retry(str(temp_path), self.path)
         except BaseException:
             try:
@@ -298,18 +505,25 @@ class ConfigStore:
     def load_or_create(self) -> tuple[AppConfig, str]:
         with self._lock:
             try:
-                return self._read_locked()
+                config, revision, needs_upgrade = self._read_locked()
             except FileNotFoundError:
                 default = AppConfig()
                 revision = self._write_locked(default)
                 return default, revision
+            if needs_upgrade:
+                revision = self._write_locked(config)
+            return config, revision
 
     def load(self) -> tuple[AppConfig, str]:
         with self._lock:
             try:
-                return self._read_locked()
+                config, revision, _ = self._read_locked()
             except FileNotFoundError:
-                raise ValueError('configuration_or_state_invalid') from None
+                raise ConfigError(
+                    'configuration_or_state_invalid',
+                    f'配置文件不存在。\n{_recovery_hint(self.path)}',
+                ) from None
+            return config, revision
 
     def public_view(self, config: AppConfig, revision: str, *, active_port: int | None = None) -> dict[str, Any]:
         return {
@@ -317,8 +531,7 @@ class ConfigStore:
             'host': config.host,
             'port': config.port,
             'active_port': active_port if active_port is not None else config.port,
-            'data_dir': str(self.location.root),
-            'data_source': self.location.source,
+            'data_dir': str(self.root),
             'vpn_ip': config.vpn_ip,
             'smtp': {
                 'host': config.smtp.host,
@@ -333,9 +546,12 @@ class ConfigStore:
     def update_from_web(self, data: SettingsInput) -> tuple[AppConfig, str, bool, bool]:
         with self._lock:
             try:
-                current, current_rev = self._read_locked()
+                current, current_rev, _ = self._read_locked()
             except FileNotFoundError:
-                raise ValueError('configuration_or_state_invalid') from None
+                raise ConfigError(
+                    'configuration_or_state_invalid',
+                    f'配置文件不存在。\n{_recovery_hint(self.path)}',
+                ) from None
             if data.revision != current_rev:
                 raise ValueError('configuration_conflict')
             next_smtp = SmtpConfig(
@@ -346,7 +562,7 @@ class ConfigStore:
                 mail_from=data.smtp.mail_from,
             )
             updated = AppConfig(
-                version=current.version,
+                version=CONFIG_VERSION,
                 mode=current.mode,
                 host=current.host,
                 port=data.port,

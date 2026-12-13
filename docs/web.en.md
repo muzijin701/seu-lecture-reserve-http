@@ -32,14 +32,14 @@ Admin and university accounts serve separate roles. In server mode, all admins s
 
 ### Data directory location
 
-The app stores all persistent data in one **data directory**, including `config.json`, `accounts.sqlite3`, `manager.lock`, and `accounts/`.
+The app stores all persistent data in one **data directory**, including `config.json`, `accounts.sqlite3`, `manager.lock`, and `accounts/`. Inspect active paths anytime with `seu-reserve --paths` (or `seu-reserve --data-dir <path> --paths`).
 
-1. **Portable mode** uses `data/` next to the executable. The presence of a `data` entry locks portable mode. Symlinks (including broken links), Windows junctions, non-directory entries, unwritable directories, and permission failures during validation stop startup with `invalid_data_directory`.
-2. **Installed mode** uses `~/.seu-reserve` when there is no `data` entry beside the program. If that location exists, it must be a regular writable directory. If the app needs to create it, your home directory must be a regular writable directory. Invalid locations, including symlinks and Windows junctions, stop startup. Scoop, Homebrew, and the install scripts use this layout by default.
+1. **Default directory**: Unpacked bundles, script installs, Scoop/Homebrew installs, and source launches all default to `~/.seu-reserve/`. A `data/` folder beside the executable is no longer used.
+2. **Per-run override**: Pass `--data-dir <path>` to isolate testing data or run multiple independent instances (no parallel environment variable is provided). Relative paths resolve from the current working directory.
+3. **Validation and permissions**: On normal startup, the target path must be a writable regular directory or have a writable regular parent. Symlinks and Windows reparse points are rejected with `invalid_data_directory` without falling back to `~/.seu-reserve/`. On macOS/Linux, app-owned sensitive directories and files use `0700`/`0600` and are tightened on startup; on Windows, home-directory isolation protects the default location and a permission reminder is printed on startup when `--data-dir` points outside your home directory.
+4. **Single service per data directory**: An OS-level file lock (`manager.lock`) permits one management service per data directory and prompts you to use the running instance on duplicate launch. Separate `--data-dir` paths run independently.
 
-If you see `invalid_data_directory`, check the selected path's type and write permissions. In portable mode, fix `data/` and restart. The app switches to `~/.seu-reserve` only after you move the `data` entry away.
-
-This release supports configuration through the data directory. Legacy `.env` files, legacy `state/` folders, `--config`, and data-directory override flags are unsupported.
+Legacy `.env` files, legacy `state/` folders, `--config`, `--server`, `--host`, and `--port` flags are unsupported.
 
 ## Managing accounts
 
@@ -62,7 +62,7 @@ Restarting the service resumes accounts that were running. [Configuration and tr
 
 ## systemd service
 
-These steps apply to Linux x86-64 servers using systemd. After installing, complete both steps as the same regular user with `sudo` access. Replace `~/.local/share/seu-reserve/seu-reserve` with the actual absolute path to your executable. [Installation](../README.en.md#install)
+These steps apply to Linux (x86-64 or ARM64) servers using systemd. After installing, complete both steps as the same regular user with `sudo` access. Replace `~/.local/share/seu-reserve/seu-reserve` with the actual absolute path to your executable. [Installation](../README.en.md#install)
 
 ### 1. Initialize and verify login
 
@@ -119,11 +119,18 @@ Configuration and accounts live in the [data directory](#data-directory-location
 ### Updating an existing deployment
 
 1. Stop the service and back up the full data directory.
-2. Update using your original install method ([README](../README.en.md#install)) and check `--version`. For portable mode, copy your backed-up `data/` beside the new binary.
-3. Start the app and sign in to verify the accounts and the Run Log. For systemd deployments, run `sudo systemctl start seu-reserve.service`.
+2. Update using your original install method ([README](../README.en.md#install)) — or extract the new release bundle for unpacked copies — and verify the version with `--version` / `-v`.
+3. Start the app and sign in to verify accounts and the Run Log. Valid legacy `version: 1` `config.json` files are automatically upgraded in place to `version: 2` on first normal startup (without creating a backup file). For systemd deployments, run `sudo systemctl start seu-reserve.service`.
 
 Routine updates preserve account data. If an old format produces `state_invalid` or you need to restore data, keep a backup and follow the recovery checks. [Troubleshooting](user-guide.en.md#troubleshooting)
 
-#### Switching from a legacy source deployment
+#### Manual migration from legacy portable `data/`
 
-Stop the old service and back up the data. Install the release as the same user that ran the old service. If the old data was in the project's `data/` directory, copy the complete compatible backup to that user's `~/.seu-reserve`. If that location already has data, back up both directories separately and choose one backup to restore. Update the service using the systemd steps and disable autostart for the old service if it has a different name. [systemd service](#systemd-service)
+The app no longer reads, scans, moves, or deletes a `data/` folder beside the binary. If your previous deployment stored data inside a legacy portable `data/` folder (next to an older unpacked binary or inside a source checkout):
+
+1. Stop the older program and back up the full `data/` folder (`config.json`, `accounts.sqlite3`, and `accounts/` can all be reused).
+2. If `~/.seu-reserve/` already contains data, back it up separately first so nothing is overwritten.
+3. Copy the files you want to keep from the old `data/` folder into `~/.seu-reserve/` (or into a custom directory passed via `--data-dir`).
+4. Start the new `seu-reserve`, confirm `config.json` upgrades and your accounts/Run Log appear normally, and then decide whether to delete the old program folder.
+
+When switching a legacy source deployment to a release bundle under systemd, install as the same user, migrate data into `~/.seu-reserve/`, update the [systemd service](#systemd-service), and disable autostart for any differently named old service.

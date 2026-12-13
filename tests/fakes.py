@@ -19,7 +19,7 @@ from seu_reserve.accounts import AccountInput, Accounts
 from seu_reserve.admin import hash_password
 from seu_reserve.app import Settings, run
 from seu_reserve.client import AuthenticationExpired, AuthenticationRejected, Client, RemoteError
-from seu_reserve.config import AppConfig, ConfigStore, DataLocation, SmtpConfig
+from seu_reserve.config import AppConfig, ConfigStore, SmtpConfig
 from seu_reserve.manager import Manager
 from seu_reserve.model import SERIES_CATEGORIES, moment
 from seu_reserve.poller import Snapshot
@@ -592,7 +592,7 @@ def make_config_store(root, *, mode='server', host=None, port=8080, admins=None,
         smtp=smtp,
         admins={} if mode == 'local' else (dict(ADMIN_MAP) if admins is None else dict(admins)),
     )
-    store = ConfigStore(DataLocation(root, 'portable'))
+    store = ConfigStore(root)
     store._write_locked(config)
     return store, config
 

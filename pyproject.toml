@@ -1,6 +1,6 @@
 [project]
 name = "seu-lecture-reserve-http"
-version = "0.1.1"
+version = "0.2.0"
 description = "SEU lecture reservations with a local HTTP administration console"
 license = "MIT"
 requires-python = ">=3.12,<3.13"

@@ -85,8 +85,8 @@ CAPTCHA_REFRESH_INTERVAL = 30.0
 CAPTCHA_PREFETCH_ATTEMPTS = EVENT_ATTEMPTS
 # Open the main session's connection once fast opening starts so submit can reuse it.
 MAIN_SESSION_WARM_TIMEOUT = REQUEST_TIMEOUT
-# Local diagnostics are append-only: an oversized file rotates into a single .prev backup at startup.
-DIAGNOSTICS_MAX_BYTES = 2 * 1024 * 1024
+# Local diagnostics rotate atomically at runtime into a single .prev backup at 1 MiB.
+DIAGNOSTICS_MAX_BYTES = 1 * 1024 * 1024
 # The same request failure can repeat every 0.1 s during an opening outage; one local line per
 # (reader, endpoint, reason, stage) per interval is enough for diagnosis. Suppressed repeats are
 # counted in the next emitted line.
@@ -530,7 +530,7 @@ def _state_event(settings: Settings, event: str) -> None:
 
 
 def rotate_diagnostics(directory: Path, limit: int = DIAGNOSTICS_MAX_BYTES) -> None:
-    """Rotate an oversized local diagnostics log into ``diagnostics.jsonl.prev`` at startup."""
+    """Rotate an oversized local diagnostics log into ``diagnostics.jsonl.prev``."""
     rotate_log(directory / 'diagnostics.jsonl', limit)
 
 
@@ -560,7 +560,7 @@ def run(settings: Settings, *, session: Any = None,
     mailer: Mailer | None = None
     work_updated = WorkSignal()
     timer = monotonic or (time.monotonic if clock is time.time else clock)
-    local_logs = LocalLogs(settings.state_dir)
+    local_logs = LocalLogs(settings.state_dir, max_bytes=DIAGNOSTICS_MAX_BYTES)
     captcha_worker: CaptchaWorker | None = None
     captcha_client: Client | None = None
     captcha_supply: CaptchaSupply | None = None

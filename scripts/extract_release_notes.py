@@ -7,7 +7,10 @@ from pathlib import Path
 
 
 def extract_section(changelog: Path, tag: str) -> str:
-    heading_pattern = re.compile(rf"\[{re.escape(tag)}\] \(\d{{4}}-\d{{2}}-\d{{2}}\)")
+    version = tag.removeprefix("v")
+    heading_pattern = re.compile(
+        rf"\[v?{re.escape(version)}\](?: \(\d{{4}}-\d{{2}}-\d{{2}}\)| - \d{{4}}-\d{{2}}-\d{{2}})"
+    )
     sections = re.split(r"^##(?:[ \t]+|$)", changelog.read_text(encoding="utf-8"), flags=re.M)
     matches = []
     for section in sections[1:]:

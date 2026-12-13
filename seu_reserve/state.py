@@ -37,6 +37,124 @@ TRUST_COOKIES_FILE = 'trust-cookies.json'
 TRUST_COOKIE_FIELDS = ('name', 'value', 'domain', 'path', 'secure', 'expires')
 
 
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
+_SENSITIVE_ROOT_FILES = (
+    'config.json',
+    'accounts.sqlite3',
+    'accounts.sqlite3-wal',
+    'accounts.sqlite3-shm',
+    'accounts.sqlite3-journal',
+    'manager.lock',
+)
+_SENSITIVE_ACCOUNT_FILES = (
+    'task.json',
+    'task.lock',
+    FINGERPRINT_FILE,
+    TRUST_COOKIES_FILE,
+    'runner.log',
+    'runner.log.prev',
+    'diagnostics.jsonl',
+    'diagnostics.jsonl.prev',
+)
+
+
+def is_unsafe_link(info: os.stat_result) -> bool:
+    """Identify symlinks and Windows reparse points from an lstat result."""
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def tighten_private_dir(path: Path) -> None:
+    """Tighten an existing app-owned directory to at most 0o700 on POSIX without following links."""
+    if sys.platform == 'win32':
+        return
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_DIRECTORY', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        current = stat.S_IMODE(info.st_mode)
+        if current & ~PRIVATE_DIR_MODE:
+            os.fchmod(fd, current & PRIVATE_DIR_MODE)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def tighten_private_file(path: Path) -> None:
+    """Tighten an existing app-owned regular file to at most 0o600 on POSIX without following links."""
+    if sys.platform == 'win32':
+        return
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        current = stat.S_IMODE(info.st_mode)
+        if current & ~PRIVATE_FILE_MODE:
+            os.fchmod(fd, current & PRIVATE_FILE_MODE)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create an app-owned directory with 0o700 permissions on POSIX and tighten if overly broad."""
+    path.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+    tighten_private_dir(path)
+
+
+def tighten_data_dir_permissions(root: Path) -> None:
+    """Tighten app-owned sensitive directories and files under ``root`` on macOS/Linux.
+
+    Never follows symlinks and only touches known app-owned paths inside the data directory.
+    """
+    if sys.platform == 'win32':
+        return
+    try:
+        root_info = root.lstat()
+    except OSError:
+        return
+    if is_unsafe_link(root_info) or not stat.S_ISDIR(root_info.st_mode):
+        return
+    tighten_private_dir(root)
+    for name in _SENSITIVE_ROOT_FILES:
+        tighten_private_file(root / name)
+    accounts_dir = root / 'accounts'
+    try:
+        accounts_info = accounts_dir.lstat()
+    except OSError:
+        return
+    if is_unsafe_link(accounts_info) or not stat.S_ISDIR(accounts_info.st_mode):
+        return
+    tighten_private_dir(accounts_dir)
+    try:
+        children = list(accounts_dir.iterdir())
+    except OSError:
+        return
+    for child in children:
+        try:
+            child_info = child.lstat()
+        except OSError:
+            continue
+        if is_unsafe_link(child_info) or not stat.S_ISDIR(child_info.st_mode):
+            continue
+        tighten_private_dir(child)
+        for name in _SENSITIVE_ACCOUNT_FILES:
+            tighten_private_file(child / name)
+
+
 def current_error_active(health: Mapping[str, Any]) -> bool:
     """Whether a health snapshot describes a current failure, not a recovered historical one.
 
@@ -94,7 +212,7 @@ def hold_checkpoint(directory: Path) -> Iterator[None]:
     process owns the checkpoint while the caller mutates the shared account configuration. Raises
     ``ValueError('state_in_use')`` when another process owns it.
     """
-    directory.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(directory)
     fd = open_nofollow(directory / 'task.lock', os.O_CREAT | os.O_RDWR)
     try:
         try:
@@ -108,16 +226,16 @@ def hold_checkpoint(directory: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def open_nofollow(path: Path, flags: int) -> int:
+def open_nofollow(path: Path, flags: int, mode: int = PRIVATE_FILE_MODE) -> int:
     if not hasattr(os, 'O_NOFOLLOW') and (path.is_symlink() or path.is_junction()):
         raise OSError('unsafe_state_file')
-    fd = os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0), 0o666)
+    fd = os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0), mode)
     try:
         # Windows has no O_NOFOLLOW; check the opened file before reading or writing.
         if not hasattr(os, 'O_NOFOLLOW'):
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode)
-                    or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or is_unsafe_link(info)
                     or not os.path.samestat(info, os.fstat(fd))):
                 raise OSError('unsafe_state_file')
         return fd
@@ -149,7 +267,7 @@ def load_or_create_device_fingerprint(directory: Path) -> str:
     """
     path = directory / FINGERPRINT_FILE
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(directory)
     except OSError:
         return 'stable_' + secrets.token_hex(16)
     try:
@@ -205,7 +323,7 @@ def save_trust_cookies(directory: Path, cookies: Iterable[dict], *, account: str
     """
     records = [record for item in cookies if (record := _trust_cookie_record(item)) is not None]
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(directory)
     except OSError:
         return 0
     name: str | None = None
@@ -267,7 +385,7 @@ def load_trust_cookies(directory: Path, *, account: str = '') -> list[dict[str, 
 
 class Task:
     def __init__(self, directory: Path, username: str):
-        directory.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(directory)
         self.directory = directory
         self.username = username
         self.path = directory / 'task.json'

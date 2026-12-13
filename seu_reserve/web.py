@@ -13,7 +13,6 @@ import time
 import webbrowser
 from contextlib import asynccontextmanager
 from getpass import getpass
-from importlib.metadata import PackageNotFoundError, version as package_version
 from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
@@ -26,11 +25,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
+from . import __version__
 from .accounts import AccountInput, Accounts, public_account
 from .admin import Administrators, COOKIE_NAME, LocalSessionAuth, SESSION_SECONDS, hash_password
 from .app import DEFAULT_CATEGORIES
-from .config import (AppConfig, ConfigStore, SettingsInput, is_loopback_host, resolve_data_dir)
+from .config import (CONFIG_FILENAME, AppConfig, ConfigError, ConfigStore, SettingsInput,
+                     is_loopback_host, is_outside_home, resolve_data_dir, resolve_program_dir)
 from .manager import Manager
+from .state import tighten_data_dir_permissions
 
 ASSETS = Path(__file__).parent / 'web_assets'
 # Windows registry often maps .js to application/javascript; enforce standard MIME types for static assets.
@@ -38,7 +40,6 @@ mimetypes.add_type('text/javascript', '.js')
 mimetypes.add_type('text/css', '.css')
 CAMPUSES = ['九龙湖校区', '四牌楼校区', '丁家桥校区', '无锡校区', '苏州校区']
 MAX_BODY_BYTES = 65536
-SOURCE_LABELS = {'portable': '便携目录', 'home': '用户目录'}
 
 # Normal responses, including middleware early exits, carry the same browser hardening. Plain HTTP
 # has no TLS to rely on for these, so they are always set; HSTS is deliberately absent. A 500 from
@@ -66,6 +67,7 @@ SAFE_ERRORS = {
     'configuration_conflict', 'admin_configuration_invalid', 'invalid_admin_password',
     'login_rejected', 'login_rate_limited', 'local_mode_requires_loopback', 'invalid_vpn_ip',
     'local_token_required', 'configuration_or_state_invalid', 'unsafe_state_directory',
+    'unsupported_config_version',
 }
 
 MAIL_FAILURE_REASONS = {
@@ -365,13 +367,6 @@ def create_app(accounts: Accounts, config_store: ConfigStore, *,
     return app
 
 
-def _package_version() -> str:
-    try:
-        return package_version('seu-lecture-reserve-http')
-    except PackageNotFoundError:
-        return '0.1.0'
-
-
 def _bind_socket(host: str, port: int, *, auto_fallback: bool) -> tuple[socket.socket, int]:
     info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
     family, socktype, proto, _, _ = info[0]
@@ -413,31 +408,48 @@ def _configure_redirected_stdout() -> None:
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(prog='seu-reserve', description='SEU lecture reservation console')
-    parser.add_argument('--version', action='version', version=f'%(prog)s {_package_version()}')
+    parser.add_argument('-v', '--version', action='version', version=f'%(prog)s {__version__}')
+    parser.add_argument('--paths', action='store_true',
+                        help='show program directory, data directory, config and log paths and exit')
+    parser.add_argument('--data-dir', metavar='PATH', default=None,
+                        help='override the data directory for this run (default: ~/.seu-reserve)')
     parser.add_argument('--open', action='store_true', help='open the launch link in the default browser (local mode)')
     parser.add_argument('--hash-password', action='store_true', help='generate an administrator password hash locally')
     args = parser.parse_args(argv)
     try:
+        _configure_redirected_stdout()
         if args.hash_password:
             password = getpass('管理员密码：')
             if password != getpass('再次输入密码：'):
                 raise ValueError('invalid_admin_password')
             print(hash_password(password))
             return 0
-        _configure_redirected_stdout()
-        location = resolve_data_dir()
-        store = ConfigStore(location)
+        if args.paths:
+            program_dir = resolve_program_dir()
+            data_dir = resolve_data_dir(args.data_dir, validate_writable=False)
+            print(f'程序目录：{program_dir}', flush=True)
+            print(f'数据目录：{data_dir}', flush=True)
+            print(f'配置文件：{data_dir / CONFIG_FILENAME}', flush=True)
+            print(f'进程日志：{data_dir / "accounts" / "<id>" / "runner.log"}', flush=True)
+            print(f'诊断日志：{data_dir / "accounts" / "<id>" / "diagnostics.jsonl"}', flush=True)
+            return 0
+        data_dir = resolve_data_dir(args.data_dir)
+        store = ConfigStore(data_dir)
         config, _ = store.load_or_create()
         administrators = Administrators(config.admins) if config.mode == 'server' else None
         local_auth = LocalSessionAuth() if config.mode == 'local' else None
-        accounts = Accounts(location.root)
+        accounts = Accounts(data_dir)
+        tighten_data_dir_permissions(data_dir)
         sock, actual_port = _bind_socket(config.host, config.port, auto_fallback=(config.mode == 'local'))
         stop_opener = threading.Event()
         try:
             app = create_app(accounts, store, config=config, administrators=administrators,
                              local_auth=local_auth, active_port=actual_port)
-            print(f'数据目录（{SOURCE_LABELS[location.source]}）：{location.root}', flush=True)
+            print(f'数据目录：{data_dir}', flush=True)
             print(f'配置文件：{store.path}', flush=True)
+            if sys.platform == 'win32' and is_outside_home(data_dir):
+                print('提示：当前数据目录位于用户主目录之外，请自行确认目录访问权限，避免其他系统账号读取学校密码与 Cookie。',
+                      flush=True)
             launch_url = ''
             if config.mode == 'local':
                 assert local_auth is not None
@@ -484,7 +496,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except (ValueError, OSError, sqlite3.Error) as exc:
         reason = str(exc) if isinstance(exc, ValueError) and str(exc) in SAFE_ERRORS else 'configuration_or_state_invalid'
-        print('event=web_configuration_or_state_invalid reason=' + reason)
+        print('event=web_configuration_or_state_invalid reason=' + reason, flush=True)
+        if isinstance(exc, ConfigError) and exc.detail:
+            print(exc.detail, flush=True)
+        elif reason == 'manager_already_running':
+            print('该数据目录已有正在运行的 seu-reserve 管理服务，请直接使用已运行的实例'
+                  '（如需多开，请用 --data-dir 指定独立的数据目录）。', flush=True)
+        elif reason == 'invalid_data_directory':
+            print('数据目录不可用：请确认目标路径是可写的普通目录（或其父目录可写），且不是符号链接或 Windows 重解析点。',
+                  flush=True)
         return 1
     except (KeyboardInterrupt, EOFError):
         return 130

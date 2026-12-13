@@ -14,18 +14,17 @@ This glossary standardizes domain terminology. Specific conditions, timings, and
 | University account (学校账号) | A campus card account registered in the console to authenticate with the university and book lectures. |
 | Local mode (本机模式) | Default single-machine mode listening only on loopback and entering the **console** passwordlessly via a **launch link** (avoid "desktop / standard edition"). |
 | Server mode (服务器模式) | Mode for trusted LAN or VPN deployment supporting remote listening and requiring **admin account** sign-in (avoid "remote / multi-user edition"). |
-| Standalone release bundle (独立发布包) | Single per-platform archive containing the bundled runtime, used for manual extraction or install channels. |
+| Release bundle (发布包) | Single per-platform archive containing the bundled runtime without `data/`, shared by **unpacked bundles**, install scripts, Scoop, and Homebrew. |
+| Unpacked bundle (免安装版) | Running an extracted **release bundle** directly; shares the same default **data directory** (`~/.seu-reserve/`) as installed copies. |
 | Build staging directory (构建暂存目录) | Temporary private workspace exclusive to one build for intermediate files and unverified output. |
 | Build output directory (构建产物目录) | Verified local output location (`dist/`) used for testing, distribution, and release publication. |
 | Source launch (源码运行) | Running the project from a source checkout for development, testing, and debugging. |
 | Linux persistent deployment (Linux 常驻部署) | Running the installed binary on a Linux server under system service management (systemd) so it starts on boot. |
-| Program directory (程序目录) | Directory containing the standalone executable, or a source checkout root with `pyproject.toml` (excluding installed package paths). A `data/` entry here locks **portable mode**. |
-| Data directory (数据目录) | Directory chosen by **portable mode** or **installed mode** that holds one instance's local configuration, account database, state, and logs. |
-| Portable mode (便携模式) | Data layout locked when `data/` exists in the **program directory**. Requires a regular writable directory; symlinks, directory junctions, and unwritable directories fail startup. |
-| Installed mode (安装模式) | Data layout using `~/.seu-reserve` under the user's home directory when no `data/` exists in the **program directory** or when running from an installed Python package. |
+| Program directory (程序目录) | Directory containing the standalone executable, or the package root when running from source; inspect anytime with `--paths`. |
+| Data directory (数据目录) | Directory holding one instance's local configuration, account database, state, and logs. Defaults to `~/.seu-reserve/` across all install methods; overridden per run only via `--data-dir <path>`. |
+| Config schema version (配置格式版本) | Independent integer `version` field in `config.json` (currently `2`), decoupled from the app release version; incremented only on schema changes. |
 | Application configuration (应用配置) | Instance-wide settings stored in `config.json`, distinct from per-account configuration. |
 | Launch link (启动链接) | Terminal URL with a random token printed on **local mode** startup to establish a browser session without a password. |
-| Portable directory (便携目录) | The `data/` path designated by **portable mode**, which becomes the **data directory** after passing regular-directory and writability checks. Independent of **local mode** vs **server mode**. |
 | Recipient email (收信邮箱) | Per-account notification recipient address, distinct from the shared sender mailbox. |
 | SMTP authorization code (SMTP 授权码) | Credential issued by the mail provider (also called an app-specific password) used to authenticate the shared sender mailbox. |
 | Account sidebar (账号侧栏) | Fixed scrollable left panel in the console displaying account cards, with the selected account highlighted. |
@@ -36,8 +35,8 @@ This glossary standardizes domain terminology. Specific conditions, timings, and
 | My Activities section (我的活动区域) | Read-only console section showing the latest personal reservation snapshot. |
 | API Responses section (接口响应区域) | Console section displaying the latest raw responses from the four university endpoints, expandable for inspection. |
 | Run Log (运行记录) | Recent sanitized business event summaries stored in account local state and displayed in the console's Run Log section. |
-| Diagnostic log (诊断日志) | Account-private structured troubleshooting log (`diagnostics.jsonl`) recording keepalive, prewarm, captcha fetch, submission receipt, and failure timing metrics; excluded from console UI, emails, and public outputs. |
-| Process log (进程日志) | Managed worker stdout/stderr log (`runner.log`) for inspecting event streams and abnormal exits. |
+| Diagnostic log (诊断日志) | Account-private structured troubleshooting log (`diagnostics.jsonl`, rotated at runtime at 1 MiB into a single `.prev`) recording keepalive, prewarm, captcha fetch, submission receipt, and failure timing metrics; excluded from console UI, emails, and public outputs. |
+| Process log (进程日志) | Managed worker stdout/stderr log (`runner.log`, rotated at runtime at 1 MiB into a single `.prev`) for inspecting event streams and abnormal exits. |
 | SMS verification modal (短信认证弹框) | Console dialog for requesting an SMS code, submitting the OTP, and viewing verification status. |
 | Section jump links (区域直达链接) | Anchor links in the account status bar jumping to sections for the selected account. |
 

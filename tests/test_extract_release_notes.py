@@ -75,3 +75,20 @@ def test_extract_release_notes_cli_outputs_repository_v0_1_1(tmp_path: Path) -> 
     assert notes.startswith("## 简体中文\n\n")
     assert "\n\n## English\n\n" in notes
     assert "invalid_data_directory" in notes
+
+
+def test_extract_release_notes_cli_outputs_repository_v0_2_0(tmp_path: Path) -> None:
+    output = tmp_path / "release-notes-020.md"
+    result = subprocess.run(
+        [sys.executable, "-B", "scripts/extract_release_notes.py", "v0.2.0", "--output", str(output)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    notes = output.read_text(encoding="utf-8")
+    assert notes.startswith("## 简体中文\n\n")
+    assert "\n\n## English\n\n" in notes
+    assert "--data-dir" in notes
+    assert "Linux ARM64" in notes

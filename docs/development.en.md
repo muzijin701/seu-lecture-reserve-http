@@ -13,7 +13,7 @@ uv sync --locked
 uv run --locked seu-reserve
 ```
 
-Running from source uses `~/.seu-reserve` by default. To give a development instance its own data directory, create a regular writable `data/` directory in the repository root and confirm the active path in the terminal output. [Data directory requirements](web.en.md#data-directory-location)
+Running from source uses `~/.seu-reserve/` by default. To give a development instance its own data directory, pass `--data-dir` (for example `uv run --locked seu-reserve --data-dir ./dev-data`, and check paths first with `--paths`). [Data directory requirements](web.en.md#data-directory-location)
 
 ## Checks and standalone packaging
 
@@ -23,9 +23,9 @@ uv run --locked pytest -q
 uv run --locked --with "pyinstaller>=6.10" python scripts/build_release.py
 ```
 
-`mypy` runs static type checks and `pytest` runs the offline regression suite. Local builds write to a private staging directory and replace `dist/` atomically only after verification; failures preserve the previous usable artifacts. The build refuses to replace `dist/` if it contains portable user data or links — stop the portable app, back up and move real data out of `dist/`, then retry. [Release decision](adr/0025-strict-portable-lock-and-guarded-release.en.md)
+`mypy` runs static type checks and `pytest` runs the offline regression suite. Local builds write to a private staging directory, verify the archive (without `data/`) and checksum, and replace `dist/` atomically; failures preserve the previous usable artifacts. **Rebuilding clears any data inside the old `dist/` directory**: back up any files stored inside `dist/` (from older versions or `--data-dir`) before rebuilding. [Architecture decision](adr/0027-single-user-data-directory-and-release-alignment.en.md)
 
-After building a local archive, run `uv run --locked python -m scripts.check_release smoke`. It tests portable launch, installation, upgrade replacement, and user data preservation inside a temporary directory without university credentials or existing user data. The release workflow publishes a GitHub Release only after all supported platforms pass verification and SHA-256 checks; Scoop and Homebrew manifests are then updated using the published version, asset URLs, and checksums.
+After building a local archive, run `uv run --locked python -m scripts.check_release smoke`. It verifies inside a temporary directory that the unpacked archive contains no `data/`, read-only `--version`/`-v`/`--paths` queries work without creating files, `--data-dir` and default launches succeed, and script installation and upgrade replacement preserve user data. The release workflow verifies all four targets (Windows `x86_64`, macOS `arm64`, Linux `x86_64`, Linux `arm64`) plus version/`CHANGELOG` guards before publishing; Scoop and Homebrew manifests are then updated using the published version, asset URLs, and checksums.
 
 ## Live maintainer acceptance
 

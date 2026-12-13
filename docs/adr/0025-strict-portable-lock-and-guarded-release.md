@@ -6,6 +6,8 @@ status: accepted
 
 [English](0025-strict-portable-lock-and-guarded-release.en.md) · [文档导航](../README.md) · [术语表](../../GLOSSARY.md) · [数据目录选址](../web.md#数据目录选址)
 
+便携模式选址与 `dist/` 便携数据保护规则后续已由 [ADR-0027](0027-single-user-data-directory-and-release-alignment.md) 取代。
+
 [ADR-0024](0024-portable-config-and-dual-mode-console.md) 确立了便携目录优先。此前实现允许 `data/` 指向符号链接或 Windows 目录连接，并在该位置不可写时改用 `~/.seu-reserve`。这会让程序在便携数据不可用时打开另一套配置和账号。发布流程也需要保护同一标签下已公开的压缩包及其校验值。
 
 ## 决策

@@ -14,6 +14,7 @@ ARTIFACTS = {
     'release-windows-x86_64': f'seu-reserve-{VERSION}-windows-x86_64.zip',
     'release-macos-arm64': f'seu-reserve-{VERSION}-macos-arm64.tar.gz',
     'release-linux-x86_64': f'seu-reserve-{VERSION}-linux-x86_64.tar.gz',
+    'release-linux-arm64': f'seu-reserve-{VERSION}-linux-arm64.tar.gz',
 }
 CHECKSUMS = 'SHA256SUMS.txt'
 
@@ -41,7 +42,7 @@ def run_collector(source: Path, output: Path) -> subprocess.CompletedProcess:
     )
 
 
-def test_complete_release_copies_three_verified_archives(tmp_path: Path) -> None:
+def test_complete_release_copies_four_verified_archives(tmp_path: Path) -> None:
     source = fixture_artifacts(tmp_path)
     output = tmp_path / 'publication'
     result = run_collector(source, output)

@@ -85,6 +85,7 @@ const errors = {
   invalid_port: '端口号必须在 1 到 65535 之间。',
   invalid_vpn_ip: '备用网关 IP 格式不正确。',
   unknown_configuration_key: '配置文件包含未知字段，请检查 config.json。',
+  unsupported_config_version: '配置文件版本高于当前程序支持的版本，请升级 seu-reserve。',
   local_mode_requires_loopback: '本机模式只允许绑定环回地址。',
   password_required: '新增账号需要学校密码。',
   stop_timeout: '账号尚未停止，请稍后查看。',
@@ -1364,7 +1365,6 @@ window.addEventListener('beforeunload', event => {
 
 /* ---------- 系统设置（config.json） ---------- */
 
-const sourceLabels = { portable: '便携目录', home: '用户目录' };
 const modeLabels = { local: '本机模式', server: '服务器模式' };
 let settingsRevision = '';
 
@@ -1387,7 +1387,7 @@ function populateSettings(data) {
     ? `（当前实际监听 ${data.active_port}）`
     : '';
   $('settings-mode').textContent = `${modeLabels[data.mode] || data.mode} · ${data.host}:${data.port}${portInfo}`;
-  $('settings-data-dir').textContent = `${data.data_dir}（${sourceLabels[data.data_source] || data.data_source}）`;
+  $('settings-data-dir').textContent = data.data_dir || '—';
   const form = $('settings-form');
   form.elements.port.value = String(data.port);
   form.elements.vpn_ip.value = data.vpn_ip || '';

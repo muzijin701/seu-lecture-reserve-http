@@ -17,9 +17,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from seu_reserve import __version__
 from seu_reserve.accounts import Accounts, account_environ
 from seu_reserve.admin import Administrators, COOKIE_NAME, HASH_PATTERN, LocalSessionAuth, SESSION_SECONDS, hash_password
-from seu_reserve.config import AppConfig, ConfigStore, DataLocation
+from seu_reserve.config import AppConfig, ConfigStore
 from seu_reserve.manager import Manager
 from seu_reserve.state import Task, task_running
 from seu_reserve.web import create_app, main
@@ -681,23 +682,30 @@ def test_main_reports_safe_configuration_reasons(tmp_path, capsys, monkeypatch):
     import seu_reserve.web as web_module
     root = tmp_path / 'data'
     root.mkdir()
-    monkeypatch.setattr(web_module, 'resolve_data_dir', lambda: DataLocation(root, 'portable'))
+    monkeypatch.setattr(web_module, 'resolve_data_dir', lambda _arg=None, **_kw: root)
     cfg = root / 'config.json'
 
-    cfg.write_text(json.dumps({'version': 1, 'mode': 'local', 'port': 0}), encoding='utf-8')
+    cfg.write_text(json.dumps({'version': 2, 'mode': 'local', 'port': 0}), encoding='utf-8')
     assert main([]) == 1
     assert 'reason=invalid_port' in capsys.readouterr().out
     assert not (root / 'accounts.sqlite3').exists()
 
-    cfg.write_text(json.dumps({'version': 1, 'mode': 'local', 'host': '0.0.0.0'}), encoding='utf-8')
+    cfg.write_text(json.dumps({'version': 2, 'mode': 'local', 'host': '0.0.0.0'}), encoding='utf-8')
     assert main([]) == 1
     assert 'reason=local_mode_requires_loopback' in capsys.readouterr().out
 
-    cfg.write_text(json.dumps({'version': 1, 'unknown_field': 'SIMULATED_SECRET'}), encoding='utf-8')
+    cfg.write_text(json.dumps({'version': 2, 'unknown_field': 'SIMULATED_SECRET'}), encoding='utf-8')
     assert main([]) == 1
     output = capsys.readouterr().out
     assert 'reason=unknown_configuration_key' in output
+    assert 'unknown_field' in output
     assert 'SIMULATED_SECRET' not in output
+
+    cfg.write_text(json.dumps({'version': 99, 'mode': 'local'}), encoding='utf-8')
+    assert main([]) == 1
+    future_out = capsys.readouterr().out
+    assert 'reason=unsupported_config_version' in future_out
+    assert '99' in future_out
 
 def test_main_reports_held_manager_lock(tmp_path, capfd, monkeypatch):
     import seu_reserve.web as web_module
@@ -707,7 +715,7 @@ def test_main_reports_held_manager_lock(tmp_path, capfd, monkeypatch):
     holder = make_manager(accounts)
     holder.open()
     try:
-        monkeypatch.setattr(web_module, 'resolve_data_dir', lambda: DataLocation(root, 'portable'))
+        monkeypatch.setattr(web_module, 'resolve_data_dir', lambda _arg=None, **_kw: root)
         result = {}
 
         def run_main():
@@ -718,7 +726,9 @@ def test_main_reports_held_manager_lock(tmp_path, capfd, monkeypatch):
         thread.join(30)
         assert not thread.is_alive(), 'main hung instead of failing on a held manager lock'
         assert result['code'] == 1
-        assert 'reason=manager_already_running' in capfd.readouterr().out
+        out = capfd.readouterr().out
+        assert 'reason=manager_already_running' in out
+        assert '--data-dir' in out
     finally:
         holder.close()
 
@@ -912,8 +922,8 @@ def test_web_without_admin_configuration_refuses_before_creating_data(tmp_path, 
     import seu_reserve.web as web_module
     root = tmp_path / 'data'
     root.mkdir()
-    (root / 'config.json').write_text(json.dumps({'version': 1, 'mode': 'server', 'admins': {}}), encoding='utf-8')
-    monkeypatch.setattr(web_module, 'resolve_data_dir', lambda: DataLocation(root, 'portable'))
+    (root / 'config.json').write_text(json.dumps({'version': 2, 'mode': 'server', 'admins': {}}), encoding='utf-8')
+    monkeypatch.setattr(web_module, 'resolve_data_dir', lambda _arg=None, **_kw: root)
     assert main([]) == 1
     assert 'reason=admin_configuration_invalid' in capsys.readouterr().out
     assert not (root / 'accounts.sqlite3').exists()
@@ -1168,9 +1178,9 @@ def test_plaintext_and_hash_admins_load_from_config_json_without_rewriting(tmp_p
     root = tmp_path / 'data'
     root.mkdir()
     config_path = root / 'config.json'
-    original = json.dumps({'version': 1, 'mode': 'server', 'admins': admins}, ensure_ascii=False, indent=2)
+    original = json.dumps({'version': 2, 'mode': 'server', 'admins': admins}, ensure_ascii=False, indent=2)
     config_path.write_text(original, encoding='utf-8')
-    loaded, _ = ConfigStore(DataLocation(root, 'portable')).load()
+    loaded, _ = ConfigStore(root).load()
     auth = Administrators(loaded.admins)
     assert all(HASH_PATTERN.fullmatch(value) for value in auth.admins.values())
     assert auth.admins['plain'] != password and config_path.read_text(encoding='utf-8') == original
@@ -1688,19 +1698,137 @@ def test_web_starts_without_system_timezone_data(tmp_path):
     assert '--hash-password' in result.stdout
     assert '--open' in result.stdout
     assert '--version' in result.stdout
-    for removed in ('--config', '--data-dir', '--server', '--host', '--port'):
+    assert '-v' in result.stdout
+    assert '--paths' in result.stdout
+    assert '--data-dir' in result.stdout
+    for removed in ('--config', '--server', '--host', '--port'):
         assert removed not in result.stdout
 
 
-def test_cli_version_and_rejected_legacy_flags(tmp_path):
-    ver = subprocess.run([sys.executable, '-m', 'seu_reserve.web', '--version'], cwd=tmp_path,
-                         capture_output=True, text=True, timeout=10)
-    assert ver.returncode == 0
-    assert ver.stdout.strip().startswith('seu-reserve ')
-    for flag in ('--config', '--data-dir', '--server', '--host', '--port'):
+def test_cli_version_paths_and_rejected_legacy_flags(tmp_path):
+    import tomllib
+    pyproject_version = tomllib.loads(
+        (Path(__file__).resolve().parents[1] / 'pyproject.toml').read_text(encoding='utf-8')
+    )['project']['version']
+    assert __version__ == pyproject_version
+
+    home = tmp_path / 'home'
+    home.mkdir()
+    env = {**os.environ, 'HOME': str(home), 'USERPROFILE': str(home), 'PYTHONUTF8': '1'}
+
+    for flag in ('--version', '-v'):
+        ver = subprocess.run([sys.executable, '-m', 'seu_reserve.web', flag], cwd=tmp_path,
+                             env=env, capture_output=True, text=True, timeout=10)
+        assert ver.returncode == 0
+        assert ver.stdout.strip() == f'seu-reserve {__version__}'
+
+    # --paths works before first run without creating any directories or files.
+    paths = subprocess.run([sys.executable, '-m', 'seu_reserve.web', '--paths'], cwd=tmp_path,
+                           env=env, capture_output=True, text=True, encoding='utf-8', timeout=10)
+    assert paths.returncode == 0, paths.stderr
+    expected_default = (home / '.seu-reserve').resolve()
+    assert str(expected_default) in paths.stdout
+    assert str(expected_default / 'config.json') in paths.stdout
+    assert 'runner.log' in paths.stdout
+    assert 'diagnostics.jsonl' in paths.stdout
+    assert not expected_default.exists()
+
+    # --data-dir relative path resolves from CWD and works with --paths even with broken or v1 config.
+    rel_dir = tmp_path / 'rel-data'
+    rel_dir.mkdir()
+    broken_cfg = rel_dir / 'config.json'
+    broken_cfg.write_text('{not-valid-json', encoding='utf-8')
+    rel_paths = subprocess.run(
+        [sys.executable, '-m', 'seu_reserve.web', '--data-dir', './rel-data', '--paths'],
+        cwd=tmp_path, env=env, capture_output=True, text=True, encoding='utf-8', timeout=10,
+    )
+    assert rel_paths.returncode == 0, rel_paths.stderr
+    assert str(rel_dir.resolve()) in rel_paths.stdout
+    assert broken_cfg.read_text(encoding='utf-8') == '{not-valid-json'
+    assert not (rel_dir / 'accounts.sqlite3').exists()
+    assert not (rel_dir / 'manager.lock').exists()
+
+    # --paths does NOT upgrade a legacy v1 config.json.
+    v1_raw = json.dumps({'version': 1, 'mode': 'local'})
+    broken_cfg.write_text(v1_raw, encoding='utf-8')
+    v1_paths = subprocess.run(
+        [sys.executable, '-m', 'seu_reserve.web', '--data-dir', str(rel_dir), '--paths'],
+        cwd=tmp_path, env=env, capture_output=True, text=True, encoding='utf-8', timeout=10,
+    )
+    assert v1_paths.returncode == 0
+    assert broken_cfg.read_text(encoding='utf-8') == v1_raw
+
+    for flag in ('--config', '--server', '--host', '--port'):
         rejected = subprocess.run([sys.executable, '-m', 'seu_reserve.web', flag], cwd=tmp_path,
                                   capture_output=True, text=True, timeout=10)
         assert rejected.returncode == 2
+
+
+def test_independent_data_dirs_can_run_simultaneous_managers(tmp_path):
+    first_dir = tmp_path / 'instance-a'
+    second_dir = tmp_path / 'instance-b'
+    first = make_manager(Accounts(first_dir))
+    second = make_manager(Accounts(second_dir))
+    first.open()
+    try:
+        second.open()
+        second.close()
+    finally:
+        first.close()
+
+
+def test_windows_outside_home_warning_is_printed_without_blocking_startup(tmp_path, capsys, monkeypatch):
+    import seu_reserve.web as web_module
+    import uvicorn
+
+    outside = tmp_path / 'outside-data'
+    fake_home = tmp_path / 'fake-home'
+    fake_home.mkdir()
+    monkeypatch.setattr(web_module, 'resolve_data_dir', lambda _arg=None, **_kw: outside)
+    monkeypatch.setattr(web_module, 'is_outside_home', lambda path: path == outside)
+    monkeypatch.setattr(web_module.sys, 'platform', 'win32')
+
+    ran = []
+
+    class FakeServer:
+        started = True
+
+        def __init__(self, _cfg):
+            pass
+
+        def run(self, sockets=None):
+            ran.append(sockets)
+
+    monkeypatch.setattr(uvicorn, 'Server', FakeServer)
+    assert web_module.main(['--data-dir', str(outside)]) == 0
+    out = capsys.readouterr().out
+    assert '用户主目录之外' in out
+    assert len(ran) == 1
+
+
+def test_worker_main_rotates_runner_log_during_runtime(tmp_path, monkeypatch):
+    import seu_reserve.manager as module
+    accounts = Accounts(tmp_path)
+    account = accounts.create(account_data())
+    log = accounts.state_dir(account['id']) / 'runner.log'
+    prev = accounts.state_dir(account['id']) / 'runner.log.prev'
+
+    def emit_many_lines(settings, **kwargs):
+        print('runtime-line-one-00001')
+        print('runtime-line-two-00002')
+        print('runtime-line-three-003')
+        return 0
+
+    monkeypatch.setattr(module, 'RUNNER_LOG_MAX_BYTES', 20)
+    monkeypatch.setattr(module.signal, 'signal', lambda *args: None)
+    monkeypatch.setattr('seu_reserve.app.load_recognizer', lambda: lambda _: '1234')
+    monkeypatch.setattr(module, 'run', emit_many_lines)
+
+    updates = queue.Queue()
+    module.worker_main(account, str(tmp_path), {}, queue.Queue(), updates, threading.Event())
+    assert updates.get_nowait()['result'] == 0
+    assert prev.read_text(encoding='utf-8') == 'runtime-line-two-00002\n'
+    assert log.read_text(encoding='utf-8') == 'runtime-line-three-003\n'
 
 
 def test_local_mode_launch_token_dns_rebinding_and_ui_controls(tmp_path):
@@ -1755,7 +1883,8 @@ def test_settings_api_updates_config_json_and_hot_restarts_workers(tmp_path):
         assert current.status_code == 200
         view = current.json()
         assert view['mode'] == 'local'
-        assert view['data_source'] == 'portable'
+        assert 'data_source' not in view
+        assert view['data_dir']
         assert view['smtp']['has_password'] is True
         assert 'password' not in view['smtp']
         assert 'synthetic-mail-secret' not in current.text
@@ -1852,5 +1981,5 @@ def test_redirected_windows_stdout_can_emit_startup_message(monkeypatch):
     with io.TextIOWrapper(buffer, encoding='cp1252') as redirected:
         monkeypatch.setattr(web_module, 'sys', SimpleNamespace(platform='win32', stdout=redirected))
         web_module._configure_redirected_stdout()
-        print('数据目录：便携目录', file=redirected, flush=True)
-        assert buffer.getvalue().decode('utf-8').splitlines() == ['数据目录：便携目录']
+        print('数据目录：用户目录', file=redirected, flush=True)
+        assert buffer.getvalue().decode('utf-8').splitlines() == ['数据目录：用户目录']

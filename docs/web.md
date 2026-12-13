@@ -32,14 +32,14 @@
 
 ### 数据目录选址
 
-所有持久数据（`config.json`、`accounts.sqlite3`、`manager.lock`、`accounts/`）统一存放在同一个**数据目录**。
+所有持久数据（`config.json`、`accounts.sqlite3`、`manager.lock`、`accounts/`）统一存放在同一个**数据目录**。随时可用 `seu-reserve --paths`（或 `seu-reserve --data-dir <路径> --paths`）只读查看当前路径。
 
-1. **便携模式**使用可执行文件旁的 `data/`。发现 `data/` 即锁定便携模式。符号链接（含断链）、Windows 目录连接、非目录条目、不可写目录或权限导致的检查失败都会报 `invalid_data_directory` 并停止启动。
-2. **安装模式**在程序旁没有 `data/` 时使用 `~/.seu-reserve`。该目录已存在时必须是普通可写目录。尚未创建时，用户主目录必须是普通可写目录。符号链接、Windows 目录连接等无效位置也会使启动失败。Scoop、Homebrew 和一键安装脚本默认采用此布局。
+1. **默认目录**：免安装版、脚本安装版、Scoop/Homebrew 安装版和源码运行默认均使用当前用户的 `~/.seu-reserve/`。程序不再探测程序旁的 `data/`。
+2. **单次覆盖**：需要隔离测试数据或服务器多开时，传入 `--data-dir <路径>`（不提供同类环境变量）。相对路径以发出命令时的工作目录为准。
+3. **安全与权限**：正常启动时，目标路径必须是可写的普通目录或有可写的普通父目录；拒绝符号链接与 Windows 重解析点，校验失败直接报 `invalid_data_directory` 并退出，不静默回退到默认目录。macOS/Linux 按 `0700`/`0600` 创建并收紧应用自有敏感目录和文件；Windows 默认依赖用户主目录隔离权限，当 `--data-dir` 指向用户主目录之外时会在启动时提醒自查目录权限。
+4. **重复启动保护**：同一数据目录同时只允许一个管理服务（操作系统级文件锁 `manager.lock`），重复启动时提示使用已运行实例并退出；使用 `--data-dir` 指定不同目录可同时运行多个独立服务。
 
-遇到 `invalid_data_directory` 时，检查所选目录的类型和写权限。便携模式出错时需修复 `data/` 后重启。只有移走该条目才会改用 `~/.seu-reserve`。
-
-本版本**不兼容旧 `.env` 文件与旧 `state/` 目录**，也不再提供 `--config` 或目录覆盖参数。
+本版本**不兼容旧 `.env` 文件与旧 `state/` 目录**，也不再提供 `--config`、`--server`、`--host` 或 `--port` 参数。
 
 ## 账号操作
 
@@ -62,7 +62,7 @@
 
 ## systemd 常驻
 
-适用于使用 systemd 的 Linux x86-64 服务器。按 [README](../README.md#安装) 安装后，以同一个有 `sudo` 权限的普通用户完成以下两步。示例使用 `~/.local/share/seu-reserve/seu-reserve`，请按实际位置填写程序的绝对路径。
+适用于使用 systemd 的 Linux（x86-64 或 ARM64）服务器。按 [README](../README.md#安装) 安装后，以同一个有 `sudo` 权限的普通用户完成以下两步。示例使用 `~/.local/share/seu-reserve/seu-reserve`，请按实际位置填写程序的绝对路径。
 
 ### 1. 配置并验证登录
 
@@ -119,11 +119,18 @@ sudo systemctl start seu-reserve.service
 ### 更新已有部署
 
 1. 停服并备份完整数据目录。
-2. 按 [README](../README.md#安装) 沿用原安装方式更新，再用 `--version` 核对版本。便携模式需把备份的 `data/` 复制到新程序旁。
-3. 启动程序并登录，确认账号与运行记录正常。用 systemd 的部署可执行 `sudo systemctl start seu-reserve.service`。
+2. 按 [README](../README.md#安装) 沿用原安装方式更新（免安装版直接解压新版覆盖或放到新目录），再用 `--version` / `-v` 核对版本。
+3. 启动程序并登录，确认账号与运行记录正常。旧版合法的 `version: 1` `config.json` 会在首次正常启动时自动原地升级为 `version: 2`（不生成备份文件）。用 systemd 的部署可执行 `sudo systemctl start seu-reserve.service`。
 
 普通更新保留账号数据。旧格式报 `state_invalid` 或需要恢复时，先保留备份再按[排错说明](user-guide.md#排错)核对。
 
-#### 从旧源码部署切换
+#### 从旧版便携 `data/` 手动迁移
 
-先停掉旧服务并备份。用原服务用户安装发布版。原数据若在项目内的 `data/`，把兼容的完整备份复制到该用户的 `~/.seu-reserve`。若该位置已有数据，先分别备份，再选一套恢复。最后按[常驻步骤](#systemd-常驻)更新服务，取消不同名旧服务的开机自启。
+新版不再读取、扫描、搬移或删除旧版程序旁的 `data/`。若你此前使用旧版便携模式（数据位于旧程序目录或项目根目录下的 `data/`）：
+
+1. 先停止旧版程序，并完整备份旧 `data/` 目录（其中 `config.json`、`accounts.sqlite3`、`accounts/` 均可沿用）。
+2. 如果 `~/.seu-reserve/` 已有数据，先将其单独备份，避免覆盖。
+3. 将旧 `data/` 中需要保留的文件复制到 `~/.seu-reserve/`（或你打算通过 `--data-dir` 使用的目录）。
+4. 启动新版 `seu-reserve`，确认 `config.json` 升级成功且账号、运行记录正常后，再决定是否删除旧程序文件夹。
+
+若是从旧源码部署切换至 systemd 常驻发布版，请用原服务用户安装发布版，按上述步骤迁入 `~/.seu-reserve/` 后更新 [systemd 服务](#systemd-常驻)，并停用不同名的旧服务。

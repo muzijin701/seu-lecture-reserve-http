@@ -89,8 +89,6 @@ if [ ! -f "$UNPACK_DIR/seu-reserve" ]; then
   exit 1
 fi
 
-# Installed binaries use ~/.seu-reserve instead of portable data/ inside the bin directory.
-rm -rf "$UNPACK_DIR/data"
 [ -f "$UNPACK_DIR/.seu-reserve-install" ] || printf '%s\n' "seu-reserve" > "$UNPACK_DIR/.seu-reserve-install"
 
 INSTALL_NAME="$(basename -- "$INSTALL_DIR")"
@@ -173,4 +171,8 @@ if [ "$NO_MODIFY_PATH" != "1" ]; then
   esac
 fi
 
-echo "Installed seu-reserve successfully! Run: $BIN_DIR/seu-reserve --version"
+DATA_DIR="${HOME}/.seu-reserve"
+echo "Installed seu-reserve successfully!"
+echo "Program directory: $INSTALL_DIR"
+echo "Data directory:    $DATA_DIR"
+echo "Run:               $BIN_DIR/seu-reserve --version"

@@ -13,7 +13,7 @@ uv sync --locked
 uv run --locked seu-reserve
 ```
 
-源码运行默认使用当前用户的 `~/.seu-reserve`。如需让开发实例使用单独的数据目录，请在项目根目录创建普通可写的 `data/`。启动后可在终端核对实际数据目录。 [数据目录要求](web.md#数据目录选址)
+源码运行默认使用当前用户的 `~/.seu-reserve/`。如需让开发实例使用单独的数据目录，请通过 `uv run --locked seu-reserve --data-dir ./dev-data` 指定（可用 `--paths` 先核对路径）。 [数据目录要求](web.md#数据目录选址)
 
 ## 检查与独立打包
 
@@ -23,9 +23,9 @@ uv run --locked pytest -q
 uv run --locked --with "pyinstaller>=6.10" python scripts/build_release.py
 ```
 
-`mypy` 做静态检查，`pytest` 运行离线回归。构建先写入私有暂存目录，验证后才整体替换 `dist/`；失败会保留上一份可用产物。现有产物如果含便携数据或链接，会拒绝替换。请先关闭便携版并把实际数据备份、移出 `dist/` 再重试。详见[发布决策](adr/0025-strict-portable-lock-and-guarded-release.md)。
+`mypy` 做静态检查，`pytest` 运行离线回归。构建先写入私有暂存目录并校验发布包（不含 `data/`）与校验值，验证通过后才原子替换整个 `dist/`；失败会保留上一份可用产物。**重新构建会清除旧 `dist/` 中的数据**：如果曾直接运行旧版产物或将 `--data-dir` 指向 `dist/` 内，请先将需要保留的文件备份到 `dist/` 之外。详见[架构决策](adr/0027-single-user-data-directory-and-release-alignment.md)。
 
-在本机生成发布包后，可以运行 `uv run --locked python -m scripts.check_release smoke`。它用临时目录验证便携启动、安装、覆盖升级和用户数据保留，无需学校账号，也不会使用现有数据。发布流程要求所有支持的平台通过检查，并核对各平台包及 SHA-256 后才公开 Release；随后用已公开的版本、附件地址和校验值更新 Scoop 与 Homebrew。
+在本机生成发布包后，可以运行 `uv run --locked python -m scripts.check_release smoke`。它用临时目录验证免安装解压包不含 `data/`、`--version`/`-v`/`--paths` 只读查询、`--data-dir` 启动、一键脚本安装、覆盖升级和用户数据保留，无需学校账号，也不会使用现有数据。发布流程要求 Windows `x86_64`、macOS `arm64`、Linux `x86_64` 与 Linux `arm64` 四个目标全部通过检查，并在 `guard` 前置核对版本号与双语 `CHANGELOG` 后才公开 Release；随后用已公开的版本、附件地址和校验值更新 Scoop 与 Homebrew。
 
 ## 维护者实盘验收
 

@@ -7,10 +7,18 @@ $LocalArchive = $env:SEU_RESERVE_ARCHIVE
 $NoModifyPath = $env:SEU_RESERVE_NO_MODIFY_PATH -eq "1"
 
 $archRaw = $env:PROCESSOR_ARCHITECTURE
-if ($archRaw -eq "ARM64") {
+$osArch = $null
+try {
+    $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+} catch {
+    $osArch = $archRaw
+}
+if ($osArch -ieq "Arm64" -or $archRaw -ieq "ARM64") {
     $Arch = "arm64"
-} else {
+} elseif ($osArch -ieq "X64" -or $archRaw -ieq "AMD64" -or $archRaw -ieq "x86_64") {
     $Arch = "x86_64"
+} else {
+    throw "Unsupported Windows architecture '$osArch' ('$archRaw')."
 }
 
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("seu-reserve-install-" + [System.Guid]::NewGuid().ToString("N"))
@@ -25,6 +33,20 @@ try {
         $Release = Invoke-RestMethod -Uri $ReleaseApi -Headers @{ "User-Agent" = "seu-reserve-installer" }
         $Pattern = "windows-$Arch\.zip$"
         $Asset = $Release.assets | Where-Object { $_.name -match $Pattern } | Select-Object -First 1
+        if (-not $Asset -and $Arch -eq "arm64") {
+            # Windows 11 ARM64 (OS build >= 22000) supports x64 emulation.
+            $SupportsX64Emulation = [System.Environment]::OSVersion.Version.Build -ge 22000
+            if ($SupportsX64Emulation) {
+                $FallbackPattern = "windows-x86_64\.zip$"
+                $Asset = $Release.assets | Where-Object { $_.name -match $FallbackPattern } | Select-Object -First 1
+                if ($Asset) {
+                    Write-Host "Notice: No native windows-arm64.zip release asset found; falling back to $($Asset.name) via Windows x64 emulation."
+                }
+            }
+            if (-not $Asset) {
+                throw "No compatible Windows ARM64 release asset found in latest release of $Repo (x64 emulation supported: $SupportsX64Emulation)."
+            }
+        }
         if (-not $Asset) {
             throw "No Windows release asset matching '$Pattern' found in latest release of $Repo."
         }
@@ -65,12 +87,6 @@ try {
 
     if (-not (Test-Path -LiteralPath (Join-Path $ExtractDir "seu-reserve.exe") -PathType Leaf)) {
         throw "Archive verification failed: seu-reserve.exe not found in extracted package."
-    }
-
-    # Installed binaries use ~/.seu-reserve instead of portable data/ next to the executable.
-    $BundledDataDir = Join-Path $ExtractDir "data"
-    if (Test-Path -LiteralPath $BundledDataDir) {
-        Remove-Item -LiteralPath $BundledDataDir -Recurse -Force
     }
 
     $Target = [System.IO.DirectoryInfo]($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir))
@@ -146,8 +162,12 @@ try {
         }
     }
 
+    $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    $DataDir = Join-Path $UserHome ".seu-reserve"
     Write-Host "Installed seu-reserve successfully!"
-    Write-Host "Run: `"$ExePath`" --version"
+    Write-Host "Program directory: $InstallDir"
+    Write-Host "Data directory:    $DataDir"
+    Write-Host "Run:               `"$ExePath`" --version"
 } finally {
     if (Test-Path -LiteralPath $TempDir) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -21,6 +21,7 @@ PLATFORMS = {
     'windows-x86_64': 'zip',
     'macos-arm64': 'tar.gz',
     'linux-x86_64': 'tar.gz',
+    'linux-arm64': 'tar.gz',
 }
 CHECKSUMS = 'SHA256SUMS.txt'
 
@@ -64,10 +65,12 @@ def collect(source: Path, destination: Path, version: str) -> None:
     )
 
 
-def check_start(binary: Path, env: dict[str, str], log: Path, data: Path) -> None:
+def check_start(binary: Path, env: dict[str, str], log: Path, data: Path,
+                extra_args: list[str] | None = None) -> None:
+    cmd = [str(binary), *(extra_args or [])]
     with log.open('wb') as output:
         with subprocess.Popen(
-            [str(binary)], cwd=binary.parent, env=env,
+            cmd, cwd=binary.parent, env=env,
             stdout=output, stderr=subprocess.STDOUT,
         ) as process:
             try:
@@ -113,49 +116,77 @@ def run_smoke() -> None:
     with tempfile.TemporaryDirectory(prefix='seu-reserve-smoke-') as temporary:
         tmp = Path(temporary).resolve()
         home = tmp / 'home'
-        portable = tmp / 'portable'
+        unpacked = tmp / 'unpacked'
         installed = tmp / 'installed'
+        custom_data = tmp / 'custom-data'
         home.mkdir()
-        portable.mkdir()
+        unpacked.mkdir()
 
         if windows:
             with zipfile.ZipFile(archive) as package:
-                package.extractall(portable)
+                package.extractall(unpacked)
         else:
             with tarfile.open(archive) as package:
-                package.extractall(portable, filter='data')
+                package.extractall(unpacked, filter='data')
 
-        if (portable / 'LICENSE').read_bytes() != (ROOT / 'LICENSE').read_bytes():
+        if (unpacked / 'LICENSE').read_bytes() != (ROOT / 'LICENSE').read_bytes():
             raise ValueError('The release archive must include the project license')
 
-        portable_data = portable / 'data'
-        if not portable_data.is_dir() or any(portable_data.iterdir()):
-            raise ValueError('The release archive must include an empty data/ directory')
+        if (unpacked / 'data').exists() or (unpacked / 'data').is_symlink():
+            raise ValueError('The release archive must not bundle a data/ directory')
 
         env = {
             **os.environ, 'HOME': str(home), 'USERPROFILE': str(home), 'PYTHONUTF8': '1',
             'SEU_RESERVE_INSTALL_DIR': str(installed), 'SEU_RESERVE_BIN_DIR': str(tmp / 'bin'),
             'SEU_RESERVE_ARCHIVE': str(archive), 'SEU_RESERVE_NO_MODIFY_PATH': '1',
         }
-        version_result = subprocess.run(
-            [str(portable / executable), '--version'], check=True, timeout=30,
-            text=True, capture_output=True, env=env,
-        )
-        if version_result.stdout.strip() != f'seu-reserve {version}':
-            raise ValueError('Packaged executable version does not match pyproject.toml')
-        subprocess.run([str(portable / executable), '--help'], check=True, timeout=30, env=env)
         home_data = home / '.seu-reserve'
-        check_start(portable / executable, env, tmp / 'portable.log', portable_data)
-        if home_data.exists():
-            raise ValueError('Portable startup unexpectedly wrote to the installed data directory')
+        for flag in ('--version', '-v'):
+            version_result = subprocess.run(
+                [str(unpacked / executable), flag], check=True, timeout=30,
+                text=True, capture_output=True, env=env,
+            )
+            if version_result.stdout.strip() != f'seu-reserve {version}':
+                raise ValueError(f'Packaged executable {flag} does not match pyproject.toml')
+        subprocess.run([str(unpacked / executable), '--help'], check=True, timeout=30, env=env)
+        paths_result = subprocess.run(
+            [str(unpacked / executable), '--paths'], check=True, timeout=30,
+            text=True, capture_output=True, env=env, encoding='utf-8',
+        )
+        if str(unpacked) not in paths_result.stdout or str(home_data) not in paths_result.stdout:
+            raise ValueError('--paths output did not report expected program and data directories')
+        custom_paths_result = subprocess.run(
+            [str(unpacked / executable), '--data-dir', str(custom_data), '--paths'],
+            check=True, timeout=30, text=True, capture_output=True, env=env, encoding='utf-8',
+        )
+        if str(custom_data) not in custom_paths_result.stdout:
+            raise ValueError('--data-dir --paths output did not report the custom data directory')
+        if home_data.exists() or custom_data.exists():
+            raise ValueError('Read-only CLI queries unexpectedly created a data directory')
+
+        check_start(unpacked / executable, env, tmp / 'unpacked.log', home_data)
+        if (unpacked / 'data').exists():
+            raise ValueError('Standalone startup unexpectedly created a portable data/ directory')
+
+        check_start(
+            unpacked / executable, env, tmp / 'custom.log', custom_data,
+            extra_args=['--data-dir', str(custom_data)],
+        )
 
         command = (
             ['pwsh', '-NoProfile', '-File', str(ROOT / 'install.ps1')]
             if windows else ['sh', str(ROOT / 'install.sh')]
         )
         subprocess.run(command, env=env, check=True, timeout=120)
-        if (installed / 'data').exists():
-            raise ValueError('The installed package unexpectedly contains a portable data directory')
+        if (installed / 'data').exists() or (installed / 'data').is_symlink():
+            raise ValueError('The installed package unexpectedly contains a data directory')
+
+        installed_paths = subprocess.run(
+            [str(installed / executable), '--paths'], check=True, timeout=30,
+            text=True, capture_output=True, env=env, encoding='utf-8',
+        )
+        if str(installed) not in installed_paths.stdout or str(home_data) not in installed_paths.stdout:
+            raise ValueError('Installed --paths output did not report expected directories')
 
         check_start(installed / executable, env, tmp / 'installed.log', home_data)
         config = home_data / 'config.json'
@@ -169,15 +200,15 @@ def run_smoke() -> None:
         subprocess.run(command, env=env, check=True, timeout=120)
         if install_marker.read_text(encoding='utf-8').strip() == old_marker:
             raise ValueError('The upgrade did not replace the old installation')
-        if (installed / 'data').exists():
-            raise ValueError('The upgrade unexpectedly recreated a portable data directory')
+        if (installed / 'data').exists() or (installed / 'data').is_symlink():
+            raise ValueError('The upgrade unexpectedly created a data directory')
         if (installed / 'LICENSE').read_bytes() != (ROOT / 'LICENSE').read_bytes():
             raise ValueError('The updated installation must retain the project license')
 
         check_start(installed / executable, env, tmp / 'upgraded.log', home_data)
         if sentinel.read_text(encoding='utf-8') != 'preserve my data' or config.read_bytes() != before:
             raise ValueError('The upgrade changed existing user data')
-        print(f'{target}: portable startup and installed startup/upgrade verified')
+        print(f'{target}: unpacked, --data-dir, --paths, installed startup and upgrade verified')
 
 
 if __name__ == '__main__':

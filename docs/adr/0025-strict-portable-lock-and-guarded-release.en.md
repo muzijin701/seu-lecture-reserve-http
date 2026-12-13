@@ -6,6 +6,8 @@ status: accepted
 
 [简体中文](0025-strict-portable-lock-and-guarded-release.md) · [Documentation index](../README.en.md) · [Glossary](../../GLOSSARY.en.md) · [Data directory location](../web.en.md#data-directory-location)
 
+The portable-mode directory rules and `dist/` portable-data guard were later superseded by [ADR-0027](0027-single-user-data-directory-and-release-alignment.en.md).
+
 [ADR-0024](0024-portable-config-and-dual-mode-console.en.md) established portable-directory precedence. Previously, the implementation allowed `data/` to point to a symlink or Windows directory junction and fell back to `~/.seu-reserve` when `data/` was unwritable, risking silently opening a different set of accounts and settings when portable data was unavailable. The release pipeline also needed safeguards protecting published archives and checksums for an existing tag.
 
 ## Decision
